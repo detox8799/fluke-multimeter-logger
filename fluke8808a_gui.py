@@ -928,10 +928,8 @@ class Graph(tk.Frame):
                 prev = t
             if cur:
                 runs.append(cur)
-            glow = blend(self.color, PLOT_BG, 0.72)
             for x, ylo, yhi in bars:
-                c.create_line(x, ylo, x, yhi, fill=glow, width=4)
-                c.create_line(x, ylo, x, yhi, fill=self.color, width=1.4)
+                c.create_line(x, ylo, x, yhi, fill=self.color, width=1)
         else:
             cur = []
             prev = None
@@ -944,18 +942,14 @@ class Graph(tk.Frame):
                 prev = t
             if cur:
                 runs.append(cur)
-        glow = blend(self.color, PLOT_BG, 0.72)
         for run in runs:
             if len(run) >= 4:
-                c.create_line(*run, fill=glow, width=5)
-        for run in runs:
-            if len(run) >= 4:
-                c.create_line(*run, fill=self.color, width=1.6)
+                c.create_line(*run, fill=self.color, width=1)
             elif len(run) == 2:
                 c.create_oval(run[0] - 2, run[1] - 2, run[0] + 2, run[1] + 2, fill=self.color, outline="")
         if (self.follow or self.span == 0) and n:
             x, y = X(times[i1 - 1]), Y(values[i1 - 1])
-            c.create_oval(x - 4, y - 4, x + 4, y + 4, fill=self.color, outline=TEXT)
+            c.create_oval(x - 3, y - 3, x + 3, y + 3, fill=self.color, outline="")
 
         # markers
         shown = 0
@@ -1158,6 +1152,10 @@ class NeonButton(tk.Frame):
 
     def set_text(self, text):
         self.b.config(text=text)
+
+    def set_enabled(self, on):
+        self.b.config(state="normal" if on else "disabled", disabledforeground=FAINT,
+                      cursor="hand2" if on else "arrow")
 
 
 class Tile(tk.Frame):
@@ -1424,9 +1422,10 @@ class App(object):
         self.idn = ""
         self.mode = "ADC"
         self.range_idx = None
+        self.test_mode = "general"      # "general" or "battery"
 
         self.port_var = tk.StringVar()
-        self.baud_var = tk.StringVar(value="9600")
+        self.baud_var = tk.StringVar(value="19200")
         self.speed_var = tk.StringVar(value="M")
         self.poll_var = tk.StringVar(value="0.5")
         self.range_var = tk.StringVar(value="Auto")
@@ -1467,6 +1466,7 @@ class App(object):
         self.build_ui()
         self.refresh_ports()
         self.show_mode()
+        self.apply_test_mode()
         self.update_preview()
         self.refresh_battery()
 
@@ -1500,8 +1500,13 @@ class App(object):
                                       command=self.toggle_connect)
         self.connect_btn.pack(side="left", padx=14)
         ttk.Button(top, text="Open log...", command=self.on_open_log).pack(side="left")
-        tk.Label(top, text="FLUKE 8808A  //  METER", bg=BG, fg=blend(LCD_FG, BG, 0.35),
-                 font=(LCD, 13, "bold")).pack(side="right")
+        ttk.Label(top, text="Testing mode", style="Bar.TLabel").pack(side="left", padx=(22, 6))
+        self.tm_buttons = {}
+        for key, label, color in (("general", "General", BLUE), ("battery", "Battery test", GREEN)):
+            b = NeonButton(top, label, lambda k=key: self.set_test_mode(k), color=color, font=(UI, 9), pady=2,
+                           width=12)
+            b.pack(side="left", padx=(0, 4))
+            self.tm_buttons[key] = b
 
         # ---- status bar (packed before the body so it stays visible)
         sbar = tk.Frame(root, bg=PANEL2, height=30)
@@ -1613,7 +1618,7 @@ class App(object):
         # ---- bottom row: battery + tiles
         bottom = tk.Frame(right, bg=BG)
         bottom.pack(side="bottom", fill="x", pady=(10, 0))
-        bat = tk.Frame(bottom, bg=PANEL, highlightthickness=1, highlightbackground=BORDER)
+        bat = self.bat_frame = tk.Frame(bottom, bg=PANEL, highlightthickness=1, highlightbackground=BORDER)
         bat.pack(side="left", fill="y")
         self.battery_panel = BatteryPanel(bat)
         self.battery_panel.pack(fill="both", expand=True)
@@ -1621,21 +1626,15 @@ class App(object):
         bb.pack(fill="x")
         ttk.Button(bb, text="Battery settings...", command=lambda: BatteryDialog(self)).pack(side="left")
         ttk.Button(bb, text="Reset count", command=self.on_reset_battery).pack(side="left", padx=6)
-        tiles = tk.Frame(bottom, bg=BG)
+        tiles = self.tiles_frame = tk.Frame(bottom, bg=BG)
         tiles.pack(side="left", fill="both", expand=True, padx=(10, 0))
         self.tiles = {}
-        for i, (key, title, color) in enumerate((("min", "Minimum", CYAN), ("max", "Maximum / peak", ORANGE),
-                                                  ("avg", "Average", GREEN), ("n", "Readings", MAGENTA))):
-            t = Tile(tiles, title, color)
-            t.grid(row=i // 2, column=i % 2, sticky="nsew", padx=(0 if i % 2 == 0 else 5, 0),
-                   pady=(0 if i < 2 else 5, 0))
-            self.tiles[key] = t
-        tiles.columnconfigure(0, weight=1)
-        tiles.columnconfigure(1, weight=1)
-        tiles.rowconfigure(0, weight=1)
-        tiles.rowconfigure(1, weight=1)
-        rb = ttk.Button(tiles, text="Reset stats", command=self.on_reset_stats)
-        rb.grid(row=2, column=1, sticky="e", pady=(6, 0))
+        self.tile_order = []
+        for key, title, color in (("min", "Minimum", CYAN), ("max", "Maximum / peak", ORANGE),
+                                  ("avg", "Average", GREEN), ("n", "Readings", MAGENTA)):
+            self.tiles[key] = Tile(tiles, title, color)
+            self.tile_order.append(key)
+        self.reset_stats_btn = ttk.Button(tiles, text="Reset stats", command=self.on_reset_stats)
 
         self.graph = Graph(right, on_view_change=self.on_graph_view_changed)
         self.graph.pack(fill="both", expand=True)
@@ -1665,6 +1664,8 @@ class App(object):
         if isinstance(data.get("battery_profiles"), dict):
             self.battery_profiles = data["battery_profiles"]
         self.battery_profile = data.get("battery_profile", "")
+        if data.get("test_mode") in ("general", "battery"):
+            self.test_mode = data["test_mode"]
 
     def save_settings(self):
         data = dict(self.naming)
@@ -1672,7 +1673,7 @@ class App(object):
                      "log_every": self.log_every_var.get(), "stop_after": self.stop_after_var.get(),
                      "speed": self.speed_var.get(), "poll": self.poll_var.get(), "window": self.window_var.get(),
                      "battery": self.battery_cfg, "battery_profiles": self.battery_profiles,
-                     "battery_profile": self.battery_profile})
+                     "battery_profile": self.battery_profile, "test_mode": self.test_mode})
         try:
             with open(os.path.join(self.script_dir, SETTINGS_FILE), "w") as f:
                 json.dump(data, f, indent=2)
@@ -1733,9 +1734,11 @@ class App(object):
             return 0.5
 
     # ================================================================ controls
-    def on_mode_button(self, mode):
+    def on_mode_button(self, mode, force=False):
         if mode == self.mode:
-            return
+            return True
+        if self.test_mode == "battery" and not force:
+            return False
         if (mode in CURRENT_MODES) != (self.mode in CURRENT_MODES):
             jack = "an amps jack (mA up to 200 mA, 10 A above that)" if mode in CURRENT_MODES \
                 else u"the V / " + OHM + u" input jack"
@@ -1744,7 +1747,7 @@ class App(object):
                     u"Switching to %s.\n\nMove the red test lead to %s.\n\n"
                     u"The meter can't move the lead for you. A lead left in an amps jack "
                     u"shorts whatever it touches and can blow the fuse." % (MODE_NAMES[mode], jack)):
-                return
+                return False
         if self.bucket is not None:
             self.flush_bucket()
         self.mode = mode
@@ -1755,6 +1758,59 @@ class App(object):
         self.reset_stats()
         self.graph.clear()
         self.show_mode()
+        return True
+
+    def set_test_mode(self, key):
+        if key == self.test_mode:
+            return
+        if self.log_file is not None:
+            messagebox.showinfo("Logging in progress", "Stop logging before switching testing mode.")
+            return
+        if key == "battery" and self.mode != "ADC":
+            if self.viewing_file:
+                messagebox.showinfo("Not a current log", "Battery test needs a DC Amps log. "
+                                                         "This file is %s." % MODE_NAMES[self.mode])
+                return
+            if not self.on_mode_button("ADC", force=True):
+                return
+        self.test_mode = key
+        self.apply_test_mode()
+        self.save_settings()
+
+    def apply_test_mode(self):
+        battery = self.test_mode == "battery"
+        for k, b in self.tm_buttons.items():
+            b.set_active(k == self.test_mode)
+        for cmd, b in self.mode_buttons.items():
+            b.set_enabled(not battery or cmd == "ADC")
+        self.show_mode()
+        # bottom row: battery panel + 2x2 tiles, or 4 tiles in a row
+        for t in self.tiles.values():
+            t.grid_forget()
+        self.reset_stats_btn.grid_forget()
+        for i in range(4):
+            self.tiles_frame.columnconfigure(i, weight=0)
+            self.tiles_frame.rowconfigure(i, weight=0)
+        if battery:
+            self.bat_frame.pack(side="left", fill="y", before=self.tiles_frame)
+            for i, key in enumerate(self.tile_order):
+                self.tiles[key].grid(row=i // 2, column=i % 2, sticky="nsew",
+                                     padx=(0 if i % 2 == 0 else 5, 0), pady=(0 if i < 2 else 5, 0))
+            for i in range(2):
+                self.tiles_frame.columnconfigure(i, weight=1)
+                self.tiles_frame.rowconfigure(i, weight=1)
+            self.reset_stats_btn.grid(row=2, column=1, sticky="e", pady=(6, 0))
+            self.tiles_frame.pack_configure(padx=(10, 0))
+        else:
+            self.bat_frame.pack_forget()
+            for i, key in enumerate(self.tile_order):
+                self.tiles[key].grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 5, 0))
+                self.tiles_frame.columnconfigure(i, weight=1)
+            self.reset_stats_btn.grid(row=1, column=3, sticky="e", pady=(6, 0))
+            self.tiles_frame.pack_configure(padx=(0, 0))
+        if self.log_file is None:
+            self.log_btn.config(text="Start battery test" if battery else "Start logging")
+        self.refresh_battery()
 
     def show_mode(self):
         mode = self.mode
@@ -1998,10 +2054,12 @@ class App(object):
         except ValueError as e:
             messagebox.showerror("Check the logging settings", str(e))
             return
-        if self.mode == "ADC" and self.battery.used_mah > 0.0005:
+        self.log_battery = self.test_mode == "battery"
+        if self.log_battery and self.battery.used_mah > 0.0005:
             if messagebox.askyesno("New battery test?",
                                    "The battery count already shows %.2f mAh used.\n\n"
-                                   "Reset it to zero for this log?" % self.battery.used_mah):
+                                   "Start a new test from zero?  (No = keep counting from where it is)"
+                                   % self.battery.used_mah):
                 self.battery.reset()
                 self.battery_msg = None
         path = self.unique_path(self.make_log_name())
@@ -2014,18 +2072,21 @@ class App(object):
         self.save_settings()
         self.preview_var.set("File: " + os.path.basename(path))
         self.log_writer = csv.writer(self.log_file)
+        extra = ["mah_used", "battery_pct"] if self.log_battery else []
         if self.log_every:
             self.log_writer.writerow(["timestamp", "elapsed_s", "mode", "unit", "avg", "min", "max",
-                                      "samples", "overloads", "mah_used", "battery_pct"])
+                                      "samples", "overloads"] + extra)
         else:
-            self.log_writer.writerow(["timestamp", "elapsed_s", "mode", "unit", "value", "mah_used", "battery_pct"])
+            self.log_writer.writerow(["timestamp", "elapsed_s", "mode", "unit", "value"] + extra)
         self.log_rows = 0
         self.log_wall0 = time.time()
         self.bucket = None
-        self.log_btn.config(text="Stop logging", style="Stop.TButton")
+        self.log_btn.config(text="Stop battery test" if self.log_battery else "Stop logging", style="Stop.TButton")
         self.update_log_status()
 
     def battery_cols(self, mode):
+        if not getattr(self, "log_battery", False):
+            return []
         if mode != "ADC" or self.battery.start_wall is None:
             return ["", ""]
         p = self.battery.percent()
@@ -2095,7 +2156,8 @@ class App(object):
             pass
         self.log_file = None
         self.log_writer = None
-        self.log_btn.config(text="Start logging", style="Accent.TButton")
+        self.log_btn.config(text="Start battery test" if self.test_mode == "battery" else "Start logging",
+                            style="Accent.TButton")
         self.log_status_var.set(prefix + "Saved {:,} rows to {}".format(self.log_rows, os.path.basename(path)))
         self.last_log_path = path
         self.current_log_path = None
@@ -2307,7 +2369,7 @@ class App(object):
         else:
             self._add_stat(value, wall)
             self.graph.add(wall, value)
-        if mode == "ADC":
+        if mode == "ADC" and self.test_mode == "battery":
             if over:
                 self.battery.gap()
             else:

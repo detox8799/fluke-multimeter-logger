@@ -16,7 +16,7 @@ Both work with Python 2.7 and 3.x and need only [pyserial](https://pypi.org/proj
 ## Setup
 
 1. **Cable:** a USB-to-RS232 adapter, then a **null-modem** cable (or null-modem adapter) to the meter's rear DB-9 port. A straight-through cable will not work.
-2. **Meter RS-232 settings:** 9600 or 19200 baud (SHIFT, then PRINT/BAUD; RANGE confirms, hold RANGE to save), 8 data bits, no parity, echo off, print-only rate 0. Set the same baud in the app.
+2. **Meter RS-232 settings:** 19200 baud (the app's default; 9600 also works) (SHIFT, then PRINT/BAUD; RANGE confirms, hold RANGE to save), 8 data bits, no parity, echo off, print-only rate 0. Set the same baud in the app.
 3. **Install pyserial:**
    ```
    py -m pip install pyserial
@@ -30,6 +30,9 @@ Both work with Python 2.7 and 3.x and need only [pyserial](https://pypi.org/proj
 
 ## App features
 
+- **Two testing modes**, switched at the top of the window:
+  - **General**: every meter mode, with min / max / average / readings in a row under the graph.
+  - **Battery test**: locked to DC Amps, adds the battery panel and shutoff detection; **Start battery test** resets the battery count and starts the log together, and the log gets mAh used and battery % columns.
 - **Dark neon interface**: big live reading with a segmented bar showing how much of the meter's range is in use.
 - **Mode buttons**: DC volts, AC volts, DC amps, AC amps, resistance, frequency, continuity, diode. When switching between amps and non-amps modes, a reminder pops up to move the red test lead. Continuity turns the reading panel green under 20 Ω, the same point at which the meter beeps.
 - **Measurement**: meter speed (slow / medium / fast), **range lock** (recommended for battery tests, so autoranging can't miss spikes), and read interval down to *Fastest* (as fast as the serial link allows, roughly 25-40 readings/s at 19200 baud).
