@@ -71,6 +71,7 @@ MODE_UNITS = dict((m, u) for m, _, u in MODES)
 MODE_NAMES = dict((m, n) for m, n, _ in MODES)
 CURRENT_MODES = ("ADC", "AAC")
 OVERLOAD = 1e9           # readings this large are the meter's overload / open (OL) value
+FIXED_RATE_MODES = ("CONT", "DIODE", "FREQ")   # the meter refuses RATE in these modes
 CONT_THRESHOLD = 20.0    # ohms: the 8808A beeps below this in continuity mode
 PANEL_BG = "#141414"
 PANEL_BEEP_BG = "#0b8a3a"  # reading panel colour while there is continuity
@@ -252,7 +253,7 @@ class MeterWorker(threading.Thread):
             self.send("FORMAT 1")
             self.send("TRIGGER 1")
             self.send(self.mode)
-            self.send("RATE " + self.speed)
+            self.apply_rate()
             self.out_q.put(("connected", idn))
 
             start = clock()
@@ -298,11 +299,21 @@ class MeterWorker(threading.Thread):
                 if kind == "mode":
                     self.send(arg)
                     self.mode = arg
+                    self.apply_rate()
                 elif kind == "rate":
-                    self.send("RATE " + arg)
                     self.speed = arg
+                    self.apply_rate()
             except RuntimeError as e:
                 self.out_q.put(("warn", str(e)))
+
+    def apply_rate(self):
+        """Set the reading speed, except in modes where the meter's speed is fixed."""
+        if self.mode in FIXED_RATE_MODES:
+            return
+        try:
+            self.send("RATE " + self.speed)
+        except RuntimeError as e:
+            self.out_q.put(("warn", "Speed not changed: %s" % e))
 
 
 # --------------------------------------------------------------------------- graph
@@ -711,9 +722,14 @@ class App(object):
         sf.pack(fill="x", pady=(8, 0))
         srow = ttk.Frame(sf)
         srow.pack(fill="x")
+        self.speed_buttons = []
         for code, label in SPEEDS:
-            ttk.Radiobutton(srow, text=label, value=code, variable=self.speed_var,
-                            command=self.on_speed).pack(side="left", padx=(0, 12))
+            rb = ttk.Radiobutton(srow, text=label, value=code, variable=self.speed_var,
+                                 command=self.on_speed)
+            rb.pack(side="left", padx=(0, 12))
+            self.speed_buttons.append(rb)
+        self.speed_note = ttk.Label(srow, text="", foreground="#777777")
+        self.speed_note.pack(side="left")
         row = ttk.Frame(sf)
         row.pack(fill="x", pady=(4, 0))
         ttk.Label(row, text="Read every (seconds)").pack(side="left")
@@ -854,6 +870,10 @@ class App(object):
 
     def show_mode(self):
         self.set_panel(PANEL_BG)
+        fixed = self.mode in FIXED_RATE_MODES
+        for rb in self.speed_buttons:
+            rb.config(state="disabled" if fixed else "normal")
+        self.speed_note.config(text="fixed in this mode" if fixed else "")
         self.mode_label.config(text=MODE_NAMES[self.mode])
         for cmd, b in self.mode_buttons.items():
             if cmd == self.mode:
