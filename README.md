@@ -25,6 +25,7 @@ Both work with Python 2.7 and 3.x and need only [pyserial](https://pypi.org/proj
    ```
    py fluke8808a_gui.py
    ```
+   On Windows you can also double-click `Start Fluke 8808A.bat`, which starts the app with the same Python as `py`.
    Pick the adapter's COM port (Windows Device Manager → Ports) and click **Connect**.
 
 ## App features
