@@ -33,6 +33,13 @@ Both work with Python 2.7 and 3.x and need only [pyserial](https://pypi.org/proj
 - Meter speed (slow / medium / fast) and read interval.
 - Live graph with a selectable time window (30 s to 24 h, or all). Hover to see any reading's value and time.
 - CSV logging with **Save every N seconds** and **Stop after N hours**. Each row has a timestamp, elapsed seconds, mode, value and unit.
+- Log file naming: type a **Name** (e.g. `PSU test`) and it's combined with the date and time, e.g. `PSU test_12-18-2026_14-30-05.csv`. The **Naming...** window sets:
+  - the pattern, using `{name}`, `{date}`, `{time}` and `{mode}` plus any text you like (e.g. `PSU-{name}-{date}`)
+  - date format: MM-DD-YYYY, DD-MM-YYYY, YYYY-MM-DD, MM-DD-YY, DD-MM-YY, YYYYMMDD or Mon-DD-YYYY
+  - time format: 24-hour, AM/PM, or none
+  - the folder logs are saved in
+
+  Existing files are never overwritten: `_2`, `_3`... is added instead. Settings are remembered in `fluke8808a_settings.json` next to the app.
 
 ## Command-line logger
 

@@ -20,8 +20,10 @@ from __future__ import print_function, division
 import bisect
 import csv
 import datetime
+import json
 import math
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -71,6 +73,40 @@ POLL_CHOICES = ["0.1", "0.25", "0.5", "1", "2", "5", "10"]
 LOG_CHOICES = ["Every reading", "1", "5", "10", "30", "60", "300"]
 WINDOW_CHOICES = [("30 s", 30), ("1 min", 60), ("5 min", 300), ("15 min", 900),
                   ("1 hour", 3600), ("6 hours", 21600), ("24 hours", 86400), ("All", 0)]
+
+# ---- log file naming
+DATE_FORMATS = [("MM-DD-YYYY", "%m-%d-%Y"), ("DD-MM-YYYY", "%d-%m-%Y"), ("YYYY-MM-DD", "%Y-%m-%d"),
+                ("MM-DD-YY", "%m-%d-%y"), ("DD-MM-YY", "%d-%m-%y"), ("YYYYMMDD", "%Y%m%d"),
+                ("Mon-DD-YYYY", "%b-%d-%Y"), ("No date", "")]
+TIME_FORMATS = [("HH-MM-SS (24 h)", "%H-%M-%S"), ("HH-MM (24 h)", "%H-%M"), ("HHMMSS (24 h)", "%H%M%S"),
+                ("hh-MM AM/PM", "%I-%M%p"), ("No time", "")]
+PATTERN_PRESETS = ["{name}_{date}_{time}", "{date}_{time}_{name}", "{name}_{date}", "{date}_{name}",
+                   "{name}_{mode}_{date}_{time}", "{name}", "{date}_{time}"]
+NAMING_DEFAULTS = {"pattern": "{name}_{date}_{time}", "date_fmt": "MM-DD-YYYY",
+                   "time_fmt": "HH-MM-SS (24 h)", "folder": ""}
+SETTINGS_FILE = "fluke8808a_settings.json"
+
+
+def build_log_name(pattern, name, date_fmt, time_fmt, mode, when):
+    """Turn a pattern like '{name}_{date}_{time}' into a safe .csv file name."""
+    df = dict(DATE_FORMATS).get(date_fmt, "")
+    tf = dict(TIME_FORMATS).get(time_fmt, "")
+    values = {
+        "name": name.strip(),
+        "date": when.strftime(df) if df else "",
+        "time": when.strftime(tf) if tf else "",
+        "mode": mode,
+    }
+    s = pattern or "{name}_{date}_{time}"
+    for k, v in values.items():
+        s = s.replace("{" + k + "}", v)
+    s = re.sub(r'[\\/:*?"<>|]', "-", s)           # characters Windows doesn't allow
+    s = re.sub(r"([ _.-])[ _.-]+", r"\1", s)        # tidy separators left by empty parts
+    s = s.strip(" _.-")
+    if s.lower().endswith(".csv"):
+        s = s[:-4]
+    return (s or "meter_log") + ".csv"
+
 
 PREFIXES = [(1e6, "M"), (1e3, "k"), (1.0, ""), (1e-3, "m"), (1e-6, MICRO), (1e-9, "n")]
 
@@ -456,6 +492,100 @@ class Graph(tk.Canvas):
             self.tag_lower(bg, item)
 
 
+# --------------------------------------------------------------------------- naming dialog
+class NamingDialog(object):
+    """Settings window for how log files are named and where they go."""
+
+    def __init__(self, app):
+        self.app = app
+        top = self.top = tk.Toplevel(app.root)
+        top.title("Log file naming")
+        top.transient(app.root)
+        top.resizable(False, False)
+        f = ttk.Frame(top, padding=12)
+        f.pack(fill="both", expand=True)
+
+        self.folder_var = tk.StringVar(value=app.naming.get("folder") or app.script_dir)
+        self.pattern_var = tk.StringVar(value=app.naming["pattern"])
+        self.date_var = tk.StringVar(value=app.naming["date_fmt"])
+        self.time_var = tk.StringVar(value=app.naming["time_fmt"])
+        self.preview = tk.StringVar()
+
+        ttk.Label(f, text="Save logs in").grid(row=0, column=0, sticky="w")
+        ttk.Entry(f, textvariable=self.folder_var, width=44).grid(row=0, column=1, sticky="ew", padx=6)
+        ttk.Button(f, text="Browse...", command=self.browse).grid(row=0, column=2)
+
+        ttk.Label(f, text="Pattern").grid(row=1, column=0, sticky="w", pady=(10, 0))
+        pc = ttk.Combobox(f, textvariable=self.pattern_var, values=PATTERN_PRESETS, width=42)
+        pc.grid(row=1, column=1, columnspan=2, sticky="ew", padx=6, pady=(10, 0))
+        ttk.Label(f, text="Pick one or type your own. Parts:  {name}  {date}  {time}  {mode}\n"
+                          "Anything else is kept as typed, e.g.  PSU-{name}-{date}",
+                  foreground="#666666").grid(row=2, column=1, columnspan=2, sticky="w", padx=6)
+
+        ttk.Label(f, text="Date format").grid(row=3, column=0, sticky="w", pady=(10, 0))
+        dc = ttk.Combobox(f, textvariable=self.date_var, state="readonly", width=18,
+                          values=[n for n, _ in DATE_FORMATS])
+        dc.grid(row=3, column=1, sticky="w", padx=6, pady=(10, 0))
+        ttk.Label(f, text="Time format").grid(row=4, column=0, sticky="w", pady=(6, 0))
+        tc = ttk.Combobox(f, textvariable=self.time_var, state="readonly", width=18,
+                          values=[n for n, _ in TIME_FORMATS])
+        tc.grid(row=4, column=1, sticky="w", padx=6, pady=(6, 0))
+
+        ttk.Label(f, text="Example").grid(row=5, column=0, sticky="w", pady=(12, 0))
+        ttk.Label(f, textvariable=self.preview, foreground="#1a5fb4",
+                  font=("Segoe UI", 10, "bold")).grid(row=5, column=1, columnspan=2, sticky="w",
+                                                      padx=6, pady=(12, 0))
+        ttk.Label(f, text="If the file already exists, _2, _3... is added instead of overwriting.",
+                  foreground="#666666").grid(row=6, column=1, columnspan=2, sticky="w", padx=6)
+
+        b = ttk.Frame(f)
+        b.grid(row=7, column=0, columnspan=3, sticky="e", pady=(14, 0))
+        ttk.Button(b, text="Reset to defaults", command=self.defaults).pack(side="left", padx=(0, 20))
+        ttk.Button(b, text="Cancel", command=top.destroy).pack(side="left", padx=4)
+        ttk.Button(b, text="Save", command=self.save).pack(side="left")
+
+        for w in (pc, dc, tc):
+            w.bind("<<ComboboxSelected>>", lambda e: self.refresh())
+        pc.bind("<KeyRelease>", lambda e: self.refresh())
+        self.refresh()
+        top.grab_set()
+
+    def current(self):
+        return {"pattern": self.pattern_var.get().strip() or NAMING_DEFAULTS["pattern"],
+                "date_fmt": self.date_var.get(), "time_fmt": self.time_var.get(),
+                "folder": self.folder_var.get().strip()}
+
+    def refresh(self):
+        name = self.app.log_name_var.get().strip() or "PSU-test"
+        self.preview.set(self.app.make_log_name(self.current(), name=name))
+
+    def browse(self):
+        d = filedialog.askdirectory(parent=self.top, initialdir=self.folder_var.get() or self.app.script_dir,
+                                    title="Folder for log files")
+        if d:
+            self.folder_var.set(d)
+
+    def defaults(self):
+        self.pattern_var.set(NAMING_DEFAULTS["pattern"])
+        self.date_var.set(NAMING_DEFAULTS["date_fmt"])
+        self.time_var.set(NAMING_DEFAULTS["time_fmt"])
+        self.folder_var.set(self.app.script_dir)
+        self.refresh()
+
+    def save(self):
+        n = self.current()
+        if n["folder"] and not os.path.isdir(n["folder"]):
+            messagebox.showerror("Folder not found", "That folder doesn't exist:\n" + n["folder"],
+                                 parent=self.top)
+            return
+        if n["folder"] == self.app.script_dir:
+            n["folder"] = ""
+        self.app.naming = n
+        self.app.save_settings()
+        self.app.update_preview()
+        self.top.destroy()
+
+
 # --------------------------------------------------------------------------- main window
 class App(object):
     def __init__(self, root):
@@ -475,7 +605,11 @@ class App(object):
         self.speed_var = tk.StringVar(value="M")
         self.poll_var = tk.StringVar(value="0.5")
         self.status_var = tk.StringVar(value="Not connected")
-        self.log_path_var = tk.StringVar()
+        self.log_name_var = tk.StringVar()
+        self.preview_var = tk.StringVar()
+        self.current_log_path = None
+        self.last_log_path = None
+        self.naming = dict(NAMING_DEFAULTS)
         self.log_every_var = tk.StringVar(value="Every reading")
         self.stop_after_var = tk.StringVar()
         self.log_status_var = tk.StringVar(value="Not logging")
@@ -488,8 +622,10 @@ class App(object):
         self.last_log_wall = None
 
         self.reset_stats()
+        self.load_settings()
         self.build_ui()
         self.refresh_ports()
+        self.update_preview()
         self.show_mode()
 
         root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -590,26 +726,30 @@ class App(object):
         # logging
         lf = ttk.LabelFrame(left, text="Logging to CSV", padding=6)
         lf.pack(fill="x", pady=(8, 0))
-        ttk.Label(lf, text="File").grid(row=0, column=0, sticky="w")
-        ttk.Entry(lf, textvariable=self.log_path_var, width=24).grid(row=0, column=1, sticky="ew", padx=4)
-        ttk.Button(lf, text="Browse...", width=9, command=self.on_browse).grid(row=0, column=2)
-        ttk.Label(lf, text="Save every (s)").grid(row=1, column=0, sticky="w", pady=(4, 0))
+        ttk.Label(lf, text="Name").grid(row=0, column=0, sticky="w")
+        name_entry = ttk.Entry(lf, textvariable=self.log_name_var, width=22)
+        name_entry.grid(row=0, column=1, sticky="ew", padx=4)
+        name_entry.bind("<KeyRelease>", lambda e: self.update_preview())
+        ttk.Button(lf, text="Naming...", width=9, command=self.open_naming_dialog).grid(row=0, column=2)
+        ttk.Label(lf, textvariable=self.preview_var, foreground="#1a5fb4").grid(
+            row=1, column=0, columnspan=3, sticky="w", pady=(2, 0))
+        ttk.Label(lf, text="Save every (s)").grid(row=2, column=0, sticky="w", pady=(4, 0))
         ttk.Combobox(lf, textvariable=self.log_every_var, values=LOG_CHOICES, width=14).grid(
-            row=1, column=1, sticky="w", padx=4, pady=(6, 0))
-        ttk.Label(lf, text="Stop after (hours)").grid(row=2, column=0, sticky="w", pady=(6, 0))
+            row=2, column=1, sticky="w", padx=4, pady=(4, 0))
+        ttk.Label(lf, text="Stop after (hours)").grid(row=3, column=0, sticky="w", pady=(4, 0))
         ttk.Entry(lf, textvariable=self.stop_after_var, width=8).grid(
-            row=2, column=1, sticky="w", padx=4, pady=(6, 0))
+            row=3, column=1, sticky="w", padx=4, pady=(4, 0))
         ttk.Label(lf, text="blank = no limit", foreground="#777777").grid(
-            row=2, column=1, columnspan=2, sticky="e", pady=(6, 0))
+            row=3, column=1, columnspan=2, sticky="e", pady=(4, 0))
         btns = ttk.Frame(lf)
-        btns.grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        btns.grid(row=4, column=0, columnspan=3, sticky="w", pady=(6, 0))
         self.log_btn = ttk.Button(btns, text="Start logging", width=14, style="Big.TButton",
                                   command=self.toggle_logging)
         self.log_btn.pack(side="left")
         ttk.Button(btns, text="Open file", command=self.on_open_file).pack(side="left", padx=6)
         ttk.Button(btns, text="Open folder", command=self.on_open_folder).pack(side="left")
         ttk.Label(lf, textvariable=self.log_status_var, foreground="#444444",
-                  wraplength=320, justify="left").grid(row=4, column=0, columnspan=3, sticky="w", pady=(6, 0))
+                  wraplength=320, justify="left").grid(row=5, column=0, columnspan=3, sticky="w", pady=(4, 0))
         lf.columnconfigure(1, weight=1)
 
         # graph
@@ -746,16 +886,60 @@ class App(object):
         self.stat_labels["Readings"].config(text="{:,}".format(self.st_n))
 
     # ---------------- logging
-    def on_browse(self):
-        path = filedialog.asksaveasfilename(
-            title="Save log as", defaultextension=".csv",
-            initialdir=self.script_dir, initialfile=self.default_log_name(),
-            filetypes=[("CSV files", "*.csv"), ("All files", "*.*")])
-        if path:
-            self.log_path_var.set(path)
+    # ---- naming and settings
+    def log_folder(self):
+        folder = self.naming.get("folder") or self.script_dir
+        return folder if os.path.isdir(folder) else self.script_dir
 
-    def default_log_name(self):
-        return "meter_log_" + datetime.datetime.now().strftime("%Y%m%d_%H%M%S") + ".csv"
+    def make_log_name(self, naming=None, name=None, when=None):
+        naming = naming or self.naming
+        return build_log_name(naming["pattern"],
+                              self.log_name_var.get() if name is None else name,
+                              naming["date_fmt"], naming["time_fmt"], self.mode,
+                              when or datetime.datetime.now())
+
+    def unique_path(self, filename):
+        path = os.path.join(self.log_folder(), filename)
+        base, ext = os.path.splitext(path)
+        n = 2
+        while os.path.exists(path):
+            path = "%s_%d%s" % (base, n, ext)
+            n += 1
+        return path
+
+    def update_preview(self):
+        if self.log_file is None:
+            self.preview_var.set("File: " + self.make_log_name())
+
+    def load_settings(self):
+        path = os.path.join(self.script_dir, SETTINGS_FILE)
+        try:
+            with open(path) as f:
+                data = json.load(f)
+        except Exception:
+            return
+        for k in NAMING_DEFAULTS:
+            if k in data:
+                self.naming[k] = data[k]
+        for key, var in (("name", self.log_name_var), ("port", self.port_var),
+                         ("log_every", self.log_every_var), ("stop_after", self.stop_after_var),
+                         ("speed", self.speed_var), ("poll", self.poll_var)):
+            if key in data:
+                var.set(data[key])
+
+    def save_settings(self):
+        data = dict(self.naming)
+        data.update({"name": self.log_name_var.get(), "port": self.port_var.get(),
+                     "log_every": self.log_every_var.get(), "stop_after": self.stop_after_var.get(),
+                     "speed": self.speed_var.get(), "poll": self.poll_var.get()})
+        try:
+            with open(os.path.join(self.script_dir, SETTINGS_FILE), "w") as f:
+                json.dump(data, f, indent=2)
+        except Exception:
+            pass
+
+    def open_naming_dialog(self):
+        NamingDialog(self)
 
     def toggle_logging(self):
         if self.log_file is not None:
@@ -764,13 +948,7 @@ class App(object):
             self.start_logging()
 
     def start_logging(self):
-        path = self.log_path_var.get().strip()
-        if not path:
-            path = os.path.join(self.script_dir, self.default_log_name())
-            self.log_path_var.set(path)
-        elif os.path.exists(path):
-            if not messagebox.askyesno("File exists", "%s already exists.\n\nReplace it?" % path):
-                return
+        path = self.unique_path(self.make_log_name())
         try:
             self.log_every = self.parse_log_every()
             self.stop_after = self.parse_stop_after()
@@ -782,6 +960,9 @@ class App(object):
         except (IOError, OSError) as e:
             messagebox.showerror("Can't open file", str(e))
             return
+        self.current_log_path = path
+        self.save_settings()
+        self.preview_var.set("File: " + os.path.basename(path))
         self.log_writer = csv.writer(self.log_file)
         self.log_writer.writerow(["timestamp", "elapsed_s", "mode", "value", "unit"])
         self.log_rows = 0
@@ -836,7 +1017,7 @@ class App(object):
     def stop_logging(self, prefix=""):
         if self.log_file is None:
             return
-        path = self.log_path_var.get()
+        path = self.current_log_path
         try:
             self.log_file.close()
         except Exception:
@@ -846,7 +1027,8 @@ class App(object):
         self.log_btn.config(text="Start logging")
         self.log_status_var.set(prefix + "Saved {:,} rows to {}".format(self.log_rows, os.path.basename(path)))
         self.last_log_path = path
-        self.log_path_var.set("")      # next start makes a fresh file
+        self.current_log_path = None
+        self.update_preview()
 
     def update_log_status(self):
         if self.log_file is None:
@@ -865,16 +1047,14 @@ class App(object):
         self.log_status_var.set(text)
 
     def on_open_file(self):
-        path = self.log_path_var.get().strip() or getattr(self, "last_log_path", "")
+        path = self.current_log_path or self.last_log_path
         if path and os.path.exists(path):
             open_with_default_app(path)
         else:
             messagebox.showinfo("No file yet", "Start logging first.")
 
     def on_open_folder(self):
-        path = self.log_path_var.get().strip()
-        folder = os.path.dirname(path) if path else self.script_dir
-        open_with_default_app(folder or self.script_dir)
+        open_with_default_app(self.log_folder())
 
     # ---------------- message pump
     def poll_queue(self):
@@ -921,6 +1101,7 @@ class App(object):
             self.reading_label.config(text="----", fg="#7CFC00")
 
     def tick(self):
+        self.update_preview()
         self.update_stats()
         self.update_log_status()
         if self.graph.dirty:
@@ -928,6 +1109,7 @@ class App(object):
         self.root.after(500, self.tick)
 
     def on_close(self):
+        self.save_settings()
         if self.log_file is not None:
             if not messagebox.askyesno("Logging in progress", "Stop logging and close?"):
                 return
