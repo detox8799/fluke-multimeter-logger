@@ -16,7 +16,7 @@ Both work with Python 2.7 and 3.x and need only [pyserial](https://pypi.org/proj
 ## Setup
 
 1. **Cable:** a USB-to-RS232 adapter, then a **null-modem** cable (or null-modem adapter) to the meter's rear DB-9 port. A straight-through cable will not work.
-2. **Meter RS-232 settings:** 9600 baud, 8 data bits, no parity, echo off, print-only rate 0.
+2. **Meter RS-232 settings:** 9600 or 19200 baud (SHIFT, then PRINT/BAUD; RANGE confirms, hold RANGE to save), 8 data bits, no parity, echo off, print-only rate 0. Set the same baud in the app.
 3. **Install pyserial:**
    ```
    py -m pip install pyserial
@@ -30,18 +30,26 @@ Both work with Python 2.7 and 3.x and need only [pyserial](https://pypi.org/proj
 
 ## App features
 
-- Mode buttons: DC volts, AC volts, DC amps, AC amps, resistance, frequency, continuity, diode.
-- Continuity: the reading panel turns green whenever there is continuity (under 20 Ω, the same point at which the meter beeps). When switching between amps and non-amps modes, a reminder pops up to move the red test lead. The meter can't move the lead for you.
-- Meter speed (slow / medium / fast) and read interval.
-- Live graph with a selectable time window (30 s to 24 h, or all). Hover to see any reading's value and time.
-- CSV logging with **Save every N seconds** and **Stop after N hours**. Each row has a timestamp, elapsed seconds, mode, value and unit.
-- Log file naming: type a **Name** (e.g. `PSU test`) and it's combined with the date and time, e.g. `PSU test_12-18-2026_14-30-05.csv`. The **Naming...** window sets:
+- **Dark neon interface**: big live reading with a segmented bar showing how much of the meter's range is in use.
+- **Mode buttons**: DC volts, AC volts, DC amps, AC amps, resistance, frequency, continuity, diode. When switching between amps and non-amps modes, a reminder pops up to move the red test lead. Continuity turns the reading panel green under 20 Ω, the same point at which the meter beeps.
+- **Measurement**: meter speed (slow / medium / fast), **range lock** (recommended for battery tests, so autoranging can't miss spikes), and read interval down to *Fastest* (as fast as the serial link allows, roughly 25-40 readings/s at 19200 baud).
+- **Graph**: drag to move back in time, mouse wheel to zoom, scrollbar, **LIVE** button to return to the newest readings, hover for exact value and time. Zoomed out, every pixel shows the lowest and highest reading in it, so short spikes never disappear. Keeps up to 10 million points (60+ hours at full speed); beyond that it thins the oldest data while keeping every peak. Markers show disconnects, reconnects, low battery and device shutoff.
+- **Open log**: load an earlier CSV and browse it the same way.
+- **Battery panel** (DC Amps): % left with a battery graphic, mAh and Wh used and left, average and recent current, time left and estimated empty time. **Battery settings** (capacity, nominal voltage, starting charge, usable capacity, warning level, shutoff detection) are saved as named profiles. **Shutoff detection** spots when the device stops drawing current, records the runtime and mAh delivered, and can stop logging.
+- **CSV logging**: by default one row per second with average, minimum, maximum, sample count, mAh used and battery %, so spikes show in the max column while a 60-hour file stays around 10 MB. Choose *Every reading* to save each raw reading instead. Optional *Stop after N hours*.
+- **Log file naming**: type a **Name** (e.g. `PSU test`) and it's combined with the date and time, e.g. `PSU test_12-18-2026_14-30-05.csv`. The **Naming...** window sets:
   - the pattern, using `{name}`, `{date}`, `{time}` and `{mode}` plus any text you like (e.g. `PSU-{name}-{date}`)
   - date format: MM-DD-YYYY, DD-MM-YYYY, YYYY-MM-DD, MM-DD-YY, DD-MM-YY, YYYYMMDD or Mon-DD-YYYY
   - time format: 24-hour, AM/PM, or none
   - the folder logs are saved in
 
   Existing files are never overwritten: `_2`, `_3`... is added instead. Settings are remembered in `fluke8808a_settings.json` next to the app.
+
+## Battery testing tips
+
+- Use the **mA** jack for devices under 200 mA and lock the range (e.g. 200 mA) so autoranging can't drop spikes or disturb the device.
+- Set the meter and app to **19200 baud**, speed **Fast**, read every **Fastest**.
+- The meter is precise but not fast: spikes shorter than a few milliseconds can be averaged or fall between readings. For millisecond-level current profiling use a dedicated tool (e.g. Nordic PPK2, Joulescope, Otii).
 
 ## Command-line logger
 
