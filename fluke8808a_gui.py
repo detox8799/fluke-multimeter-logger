@@ -245,10 +245,14 @@ class MeterWorker(threading.Thread):
             self.out_q.put(("disconnected", None))
             return
         try:
+            self.sync()
             try:
                 idn = self.send("*IDN?")
             except RuntimeError:
                 idn = ""
+            # keep only the ID line, in case anything else was left on the line
+            lines = [l.strip() for l in idn.replace("\r", "\n").split("\n") if l.strip()]
+            idn = next((l for l in lines if "FLUKE" in l.upper()), lines[-1] if lines else "")
             self.send("REMS")
             self.send("FORMAT 1")
             self.send("TRIGGER 1")
@@ -288,6 +292,21 @@ class MeterWorker(threading.Thread):
             except Exception:
                 pass
             self.out_q.put(("disconnected", None))
+
+    def sync(self):
+        """Throw away anything still on the line (a reply from a previous session,
+        print-only output...) so the first real reply lines up with its command."""
+        old = self.ser.timeout
+        try:
+            self.ser.timeout = 0.5
+            time.sleep(0.3)
+            self.ser.reset_input_buffer()
+            self.ser.write(b"\r\n")       # empty line: the meter just answers with a prompt
+            self._read_prompt()
+            time.sleep(0.1)
+            self.ser.reset_input_buffer()
+        finally:
+            self.ser.timeout = old
 
     def _run_pending_commands(self):
         while True:
