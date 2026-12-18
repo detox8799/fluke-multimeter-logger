@@ -41,12 +41,14 @@ else:
     from tkinter import ttk, filedialog, messagebox
     import queue
 
+SERIAL_ERROR = ""
 try:
     import serial
     import serial.tools.list_ports as list_ports
-except ImportError:
+except Exception as _e:
     serial = None
     list_ports = None
+    SERIAL_ERROR = "%s: %s" % (type(_e).__name__, _e)
 
 clock = getattr(time, "monotonic", time.time)
 
@@ -632,9 +634,14 @@ class App(object):
         root.after(100, self.poll_queue)
         root.after(500, self.tick)
         if serial is None:
-            messagebox.showerror("pyserial missing",
-                                 "pyserial is not installed.\n\nIn Command Prompt run:\n"
-                                 "py -m pip install pyserial")
+            messagebox.showerror(
+                "pyserial missing",
+                "This Python can't load pyserial:\n%s\n\n"
+                "Python running this app:\n%s  (version %s)\n\n"
+                "To install pyserial for this exact Python, run in Command Prompt:\n"
+                "\"%s\" -m pip install pyserial\n\n"
+                "Or start the app with:  py fluke8808a_gui.py"
+                % (SERIAL_ERROR, sys.executable, sys.version.split()[0], sys.executable))
 
     # ---------------- layout
     def build_ui(self):
