@@ -64,11 +64,16 @@ MODES = [
     ("AAC", "AC Amps", "A"),
     ("OHMS", "Resistance", OHM),
     ("FREQ", "Frequency", "Hz"),
+    ("CONT", "Continuity", OHM),
+    ("DIODE", "Diode", "V"),
 ]
 MODE_UNITS = dict((m, u) for m, _, u in MODES)
 MODE_NAMES = dict((m, n) for m, n, _ in MODES)
 CURRENT_MODES = ("ADC", "AAC")
-OVERLOAD = 1e30          # readings this large are the meter's overload (OL) value
+OVERLOAD = 1e9           # readings this large are the meter's overload / open (OL) value
+CONT_THRESHOLD = 20.0    # ohms: the 8808A beeps below this in continuity mode
+PANEL_BG = "#141414"
+PANEL_BEEP_BG = "#0b8a3a"  # reading panel colour while there is continuity
 
 SPEEDS = [("S", "Slow"), ("M", "Medium"), ("F", "Fast")]
 POLL_CHOICES = ["0.1", "0.25", "0.5", "1", "2", "5", "10"]
@@ -266,7 +271,8 @@ class MeterWorker(threading.Thread):
                         raise RuntimeError("5 readings in a row failed. Last problem: %s" % e)
                     continue
                 self.out_q.put(("reading", time.time(), t0 - start, value, self.mode))
-                wait = self.interval - (clock() - t0)
+                interval = min(self.interval, 0.1) if self.mode == "CONT" else self.interval
+                wait = interval - (clock() - t0)
                 if wait > 0:
                     self.stop_event.wait(wait)
         except Exception as e:
@@ -675,15 +681,15 @@ class App(object):
         right.pack(side="left", fill="both", expand=True, padx=(12, 0))
 
         # reading display
-        rd = tk.Frame(left, bg="#141414", padx=14, pady=6)
+        rd = self.panel = tk.Frame(left, bg=PANEL_BG, padx=14, pady=6)
         rd.pack(fill="x")
-        self.mode_label = tk.Label(rd, text="", bg="#141414", fg="#8fb8ff",
+        self.mode_label = tk.Label(rd, text="", bg=PANEL_BG, fg="#8fb8ff",
                                    font=("Segoe UI", 12, "bold"), anchor="w")
         self.mode_label.pack(fill="x")
-        self.reading_label = tk.Label(rd, text="----", bg="#141414", fg="#7CFC00",
+        self.reading_label = tk.Label(rd, text="----", bg=PANEL_BG, fg="#7CFC00",
                                       font=("Consolas", 32, "bold"), anchor="e", width=13)
         self.reading_label.pack(fill="x")
-        self.reading_time = tk.Label(rd, text="", bg="#141414", fg="#8a8a8a",
+        self.reading_time = tk.Label(rd, text="", bg=PANEL_BG, fg="#8a8a8a",
                                      font=("Segoe UI", 9), anchor="e")
         self.reading_time.pack(fill="x")
 
@@ -840,7 +846,14 @@ class App(object):
         self.update_stats()
         self.graph.clear(MODE_UNITS[mode], MODE_NAMES[mode])
 
+    def set_panel(self, color):
+        for w in (self.panel, self.mode_label, self.reading_label, self.reading_time):
+            w.config(bg=color)
+        self.reading_time.config(fg="#d8ffd8" if color != PANEL_BG else "#8a8a8a")
+        self.mode_label.config(fg="white" if color != PANEL_BG else "#8fb8ff")
+
     def show_mode(self):
+        self.set_panel(PANEL_BG)
         self.mode_label.config(text=MODE_NAMES[self.mode])
         for cmd, b in self.mode_buttons.items():
             if cmd == self.mode:
@@ -1080,8 +1093,16 @@ class App(object):
             if mode != self.mode:
                 return              # reading from before a mode switch
             unit = MODE_UNITS[mode]
-            self.reading_label.config(text=si_format(value, unit),
-                                      fg="#ff6b6b" if abs(value) >= OVERLOAD else "#7CFC00")
+            over = abs(value) >= OVERLOAD
+            if mode == "CONT":
+                beep = (not over) and value < CONT_THRESHOLD
+                self.set_panel(PANEL_BEEP_BG if beep else PANEL_BG)
+                self.mode_label.config(text="Continuity  -  CONNECTED" if beep else "Continuity  -  OPEN")
+                self.reading_label.config(text="OPEN" if over else si_format(value, unit),
+                                          fg="white" if beep else "#7CFC00")
+            else:
+                self.reading_label.config(text=si_format(value, unit),
+                                          fg="#ff6b6b" if over else "#7CFC00")
             self.reading_time.config(text=datetime.datetime.fromtimestamp(wall).strftime("%H:%M:%S"))
             if abs(value) < OVERLOAD:
                 self.st_n += 1
@@ -1106,6 +1127,7 @@ class App(object):
             if not self.status_var.get().startswith("Error"):
                 self.status_var.set("Not connected")
             self.reading_label.config(text="----", fg="#7CFC00")
+            self.show_mode()
 
     def tick(self):
         self.update_preview()

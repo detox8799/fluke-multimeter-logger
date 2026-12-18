@@ -30,7 +30,8 @@ Both work with Python 2.7 and 3.x and need only [pyserial](https://pypi.org/proj
 
 ## App features
 
-- Mode buttons: DC volts, AC volts, DC amps, AC amps, resistance, frequency. When switching between amps and non-amps modes, a reminder pops up to move the red test lead. The meter can't move the lead for you.
+- Mode buttons: DC volts, AC volts, DC amps, AC amps, resistance, frequency, continuity, diode.
+- Continuity: the reading panel turns green whenever there is continuity (under 20 Ω, the same point at which the meter beeps). When switching between amps and non-amps modes, a reminder pops up to move the red test lead. The meter can't move the lead for you.
 - Meter speed (slow / medium / fast) and read interval.
 - Live graph with a selectable time window (30 s to 24 h, or all). Hover to see any reading's value and time.
 - CSV logging with **Save every N seconds** and **Stop after N hours**. Each row has a timestamp, elapsed seconds, mode, value and unit.
