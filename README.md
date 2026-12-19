@@ -86,6 +86,17 @@ Both need Python 3.8 or newer and [pyserial](https://pypi.org/project/pyserial/)
 
   Existing files are never overwritten: `_2`, `_3`... is added instead. Settings are remembered in `fluke8808a_settings.json` next to the app.
 
+## Built-in battery profiles
+
+Pick one under **Battery test → Battery settings → Profile**. Values come from the makers' datasheets.
+
+| Profile | Capacity (typ / min) | Usable set to | Max discharge | Max charge | Cut-off |
+|---|---|---|---|---|---|
+| GEB623450 1300mAh Li-po | 1300 / 1230 mAh | 95% | 1300 mA (1C) | 1300 mA (1C) | 3.0 V |
+| KAYO KPL623450 1300mAh Li-po | 1300 / 1200 mAh | 92% | 1300 mA (1C) | 1300 mA (1C) | 3.0 V |
+
+If the measured current goes above the profile's max discharge or max charge current, the app beeps, shows a warning and puts a red marker on the graph. Set either limit to 0 to turn the check off. Built-in profiles can't be changed or deleted, but you can save an edited copy under a new name.
+
 ## Battery testing tips
 
 - Use the **mA** jack for devices under 200 mA and lock the range (e.g. 200 mA) so autoranging can't drop spikes or disturb the device.

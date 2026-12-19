@@ -55,7 +55,7 @@ except Exception as _e:
 
 clock = time.monotonic
 
-APP_VERSION = "3.0"
+APP_VERSION = "3.1"
 APP_TITLE = "Fluke 8808A Meter"
 DEFAULT_PORT = "COM7"
 SETTINGS_FILE = "fluke8808a_settings.json"
@@ -197,6 +197,29 @@ BATTERY_DEFAULTS = {
     "recent_min": 10.0, "warn_pct": 10.0,
     "shutoff_on": True, "shutoff_ma": 0.2, "shutoff_s": 60.0, "shutoff_stop_log": True,
     "current_sign": 1,      # 1: positive reading = discharging; -1: leads the other way round
+    "max_discharge_ma": 0.0,   # battery's rated limits; 0 = don't check
+    "max_charge_ma": 0.0,
+}
+
+# Ready-made battery profiles, from the battery maker's datasheet
+BUILTIN_BATTERY_PROFILES = {
+    "GEB623450 1300mAh Li-po": dict(
+        BATTERY_DEFAULTS, capacity_mah=1300.0, voltage=3.7, usable_pct=95.0,
+        max_discharge_ma=1300.0, max_charge_ma=1300.0),
+    "KAYO KPL623450 1300mAh Li-po": dict(
+        BATTERY_DEFAULTS, capacity_mah=1300.0, voltage=3.7, usable_pct=92.0,
+        max_discharge_ma=1300.0, max_charge_ma=1300.0),
+}
+BUILTIN_BATTERY_NOTES = {
+    "GEB623450 1300mAh Li-po": (
+        "From the GEB datasheet GEB-SPE-RD-2086: 1300 mAh typical, 1230 mAh minimum at 0.2C (260 mA), "
+        "so usable capacity is set to 95%. 3.7 V nominal, 4.81 Wh. Max discharge and max charge 1300 mA (1C). "
+        "Cut-off 3.0 V; the built-in protection board trips at 1.8-5.0 A or 2.8 V."),
+    "KAYO KPL623450 1300mAh Li-po": (
+        "From the KAYO datasheet PS-0307 (edition C, 2021-01-25): 1300 mAh typical, 1200 mAh minimum at 0.2C "
+        "(260 mA), so usable capacity is set to 92%. 3.7 V nominal, 4.81 Wh. Max charge and max continuous "
+        "discharge 1300 mA (1C); standard charge 650 mA. Cut-off 3.0 V; the protection board trips at "
+        "2.0-5.0 A or 2.8 V. Capacity is about 80% at 0 C and 50% at -20 C."),
 }
 
 # ---- log file naming
@@ -1870,6 +1893,8 @@ class BatteryDialog:
         ("usable_pct", "Usable capacity", "% of rated", 1, 100),
         ("recent_min", "Recent average over", "minutes", 0.5, 1440),
         ("warn_pct", "Low battery warning at", "%  (0 = off)", 0, 100),
+        ("max_discharge_ma", "Max discharge current", "mA  (0 = off) - warn above this", 0, 1e7),
+        ("max_charge_ma", "Max charge current", "mA  (0 = off) - warn above this", 0, 1e7),
         ("shutoff_ma", "Device off below", "mA", 0.0001, 10000),
         ("shutoff_s", "...for at least", "seconds", 1, 86400),
     ]
@@ -1886,17 +1911,19 @@ class BatteryDialog:
 
         ttk.Label(f, text="Profile").grid(row=0, column=0, sticky="w")
         self.name_var = tk.StringVar(value=app.battery_profile or "")
-        self.profile_box = ttk.Combobox(f, textvariable=self.name_var, width=26,
-                                        values=sorted(app.battery_profiles.keys()))
+        self.profile_box = ttk.Combobox(f, textvariable=self.name_var, width=30, values=self.profile_names())
         self.profile_box.grid(row=0, column=1, columnspan=2, sticky="w", padx=6)
         self.profile_box.bind("<<ComboboxSelected>>", lambda e: self.load_profile())
         pb = ttk.Frame(f)
-        pb.grid(row=1, column=1, columnspan=2, sticky="w", padx=6, pady=(4, 8))
+        pb.grid(row=1, column=1, columnspan=2, sticky="w", padx=6, pady=(4, 2))
         ttk.Button(pb, text="Save as profile", command=self.save_profile).pack(side="left")
         ttk.Button(pb, text="Delete profile", command=self.delete_profile).pack(side="left", padx=6)
+        self.profile_note = ttk.Label(f, text=BUILTIN_BATTERY_NOTES.get(self.name_var.get(), ""),
+                                      style="Dim.TLabel", wraplength=430, justify="left")
+        self.profile_note.grid(row=2, column=0, columnspan=3, sticky="w", pady=(2, 6))
 
         self.vars = {}
-        r = 2
+        r = 3
         for key, label, unit, lo, hi in self.FIELDS:
             if key == "shutoff_ma":
                 ttk.Separator(f).grid(row=r, column=0, columnspan=3, sticky="ew", pady=8)
@@ -1972,8 +1999,14 @@ class BatteryDialog:
         except ValueError:
             self.energy.set("--")
 
+    def profile_names(self):
+        user = sorted(n for n in self.app.battery_profiles if n not in BUILTIN_BATTERY_PROFILES)
+        return sorted(BUILTIN_BATTERY_PROFILES) + user
+
     def load_profile(self):
-        p = self.app.battery_profiles.get(self.name_var.get())
+        name = self.name_var.get()
+        p = self.app.battery_profiles.get(name) or BUILTIN_BATTERY_PROFILES.get(name)
+        self.profile_note.config(text=BUILTIN_BATTERY_NOTES.get(name, ""))
         if not p:
             return
         for key in self.vars:
@@ -1989,20 +2022,27 @@ class BatteryDialog:
         if not name:
             messagebox.showinfo("Profile name", "Type a name in the Profile box first.", parent=self.top)
             return
+        if name in BUILTIN_BATTERY_PROFILES:
+            messagebox.showinfo("Built-in profile", "That's a built-in profile. Type a new name to save your own "
+                                "version.", parent=self.top)
+            return
         try:
             cfg = self.read()
         except ValueError as e:
             messagebox.showerror("Check the settings", str(e), parent=self.top)
             return
         self.app.battery_profiles[name] = cfg
-        self.profile_box["values"] = sorted(self.app.battery_profiles.keys())
+        self.profile_box["values"] = self.profile_names()
         self.app.save_settings()
 
     def delete_profile(self):
         name = self.name_var.get().strip()
+        if name in BUILTIN_BATTERY_PROFILES:
+            messagebox.showinfo("Built-in profile", "Built-in profiles can't be deleted.", parent=self.top)
+            return
         if name in self.app.battery_profiles:
             del self.app.battery_profiles[name]
-            self.profile_box["values"] = sorted(self.app.battery_profiles.keys())
+            self.profile_box["values"] = self.profile_names()
             self.name_var.set("")
             self.app.save_settings()
 
@@ -2840,6 +2880,28 @@ class App:
                                    "title": title, "msg": msg, "charging": charging, "pct_note": note}
         self.battery_panel.redraw()
 
+    def check_battery_limits(self, wall, amps):
+        """Warn when the current is above the battery's rated discharge or charge current."""
+        cfg = self.battery_cfg
+        ma = amps * 1000.0 * (-1 if cfg.get("current_sign", 1) < 0 else 1)
+        kind = None
+        if cfg.get("max_discharge_ma") and ma > cfg["max_discharge_ma"]:
+            kind, limit = "discharge", cfg["max_discharge_ma"]
+        elif cfg.get("max_charge_ma") and -ma > cfg["max_charge_ma"]:
+            kind, limit = "charge", cfg["max_charge_ma"]
+        if kind is None:
+            self.over_limit = None
+            return
+        if getattr(self, "over_limit", None) != kind:          # mark the start of each excursion once
+            self.over_limit = kind
+            self.graph.add_marker(wall, "OVER MAX %s" % kind.upper(), RED)
+            self.root.bell()
+        self.over_limit_count = getattr(self, "over_limit_count", 0) + 1
+        if time.time() - getattr(self, "last_limit_warn", 0) > 5:
+            self.last_limit_warn = time.time()
+            self.status_var.set("Current %.1f mA is above the battery's max %s current (%g mA)"
+                                % (abs(ma), kind, limit))
+
     def on_battery_event(self, event, wall):
         if event == "stopped":
             w0, used, runtime = self.battery.stopped
@@ -3236,6 +3298,7 @@ class App:
             if over:
                 self.battery.gap()
             else:
+                self.check_battery_limits(wall, value)
                 ev = self.battery.add(wall, value)
                 if ev:
                     self.on_battery_event(ev, wall)
