@@ -46,9 +46,16 @@ except Exception as _e:
     list_ports = None
     SERIAL_ERROR = "%s: %s" % (type(_e).__name__, _e)
 
+VISA_ERROR = ""
+try:
+    import pyvisa
+except Exception as _e:
+    pyvisa = None
+    VISA_ERROR = "%s: %s" % (type(_e).__name__, _e)
+
 clock = time.monotonic
 
-APP_VERSION = "2.1"
+APP_VERSION = "3.0"
 APP_TITLE = "Fluke 8808A Meter"
 DEFAULT_PORT = "COM7"
 SETTINGS_FILE = "fluke8808a_settings.json"
@@ -176,16 +183,7 @@ MODE_NAMES = dict((m[0], m[1]) for m in MODES)
 MODE_COLORS = dict((m[0], m[3]) for m in MODES)
 CURRENT_MODES = ("ADC", "AAC")
 FIXED_RATE_MODES = ("CONT", "DIODE", "FREQ")   # the meter refuses RATE in these modes
-# full-scale values of the meter's ranges, in order (RANGE 1, 2, 3...)
-RANGES = {
-    "VDC": [0.2, 2, 20, 200, 1000],
-    "ADC": [200e-6, 2e-3, 20e-3, 200e-3, 2, 10],
-    "OHMS": [200, 2e3, 20e3, 200e3, 2e6, 20e6, 100e6],
-}
-BAR_RANGES = dict(RANGES)
-BAR_RANGES["VAC"] = [0.2, 2, 20, 200, 750]
 OVERLOAD = 1e9           # readings this large are the meter's overload / open (OL) value
-CONT_THRESHOLD = 20.0    # ohms: the 8808A beeps below this in continuity mode
 
 SPEEDS = [("S", "Slow"), ("M", "Medium"), ("F", "Fast")]
 POLL_CHOICES = ["Fastest", "0.1", "0.25", "0.5", "1", "2", "5", "10"]
@@ -350,152 +348,726 @@ def parse_stamp(s):
     return base + int(s[14:16]) * 60 + float(s[17:])
 
 
-# --------------------------------------------------------------------------- serial worker
+# --------------------------------------------------------------------------- meter connections
+class MeterError(Exception):
+    """A problem with one command or reading. The connection stays up."""
+
+
+ENDINGS = {"LF": b"\n", "CR": b"\r", "CRLF": b"\r\n"}
+
+
+def is_visa_address(port):
+    return "::" in port
+
+
+class SerialTransport:
+    """RS-232, USB-serial adapters and meters whose USB port shows up as a COM port."""
+    kind = "serial"
+
+    def __init__(self, port, cfg):
+        parity = {"N": serial.PARITY_NONE, "E": serial.PARITY_EVEN, "O": serial.PARITY_ODD}[cfg.get("parity", "N")]
+        bytesize = serial.SEVENBITS if int(cfg.get("bytesize", 8)) == 7 else serial.EIGHTBITS
+        stopbits = serial.STOPBITS_TWO if int(cfg.get("stopbits", 1)) == 2 else serial.STOPBITS_ONE
+        flow = cfg.get("flow", "none")
+        self.ser = serial.Serial(port, int(cfg.get("baud", 9600)), bytesize=bytesize, parity=parity,
+                                 stopbits=stopbits, timeout=3, xonxoff=flow == "xonxoff",
+                                 rtscts=flow == "rtscts", dsrdtr=flow == "dsrdtr")
+        if cfg.get("dtr") is not None:
+            self.ser.dtr = bool(cfg["dtr"])
+        if cfg.get("rts") is not None:
+            self.ser.rts = bool(cfg["rts"])
+        self.ending = ENDINGS.get(cfg.get("ending", "LF"), b"\n")
+
+    def write_line(self, text):
+        self.ser.write(text.encode("ascii") + self.ending)
+
+    def write_raw(self, data):
+        self.ser.write(data)
+
+    def reset_input(self):
+        self.ser.reset_input_buffer()
+
+    def _with_timeout(self, timeout, fn):
+        old = self.ser.timeout
+        if timeout is not None:
+            self.ser.timeout = timeout
+        try:
+            return fn()
+        finally:
+            self.ser.timeout = old
+
+    def read_line(self, timeout=None):
+        """Text up to the next CR or LF; '' if nothing arrives in time."""
+        def go():
+            buf = b""
+            while True:
+                c = self.ser.read(1)
+                if not c:
+                    return buf
+                if c in (b"\r", b"\n"):
+                    if buf:
+                        return buf
+                    continue
+                buf += c
+        return self._with_timeout(timeout, go).decode("ascii", "ignore").strip()
+
+    def read_until(self, marker, timeout=None):
+        def go():
+            buf = b""
+            while True:
+                c = self.ser.read(1)
+                if not c:
+                    return buf
+                buf += c
+                if buf.endswith(marker):
+                    return buf
+        return self._with_timeout(timeout, go)
+
+    def close(self):
+        try:
+            self.ser.close()
+        except Exception:
+            pass
+
+
+class VisaTransport:
+    """USB (USB-TMC), LAN and GPIB meters through PyVISA."""
+    kind = "visa"
+
+    def __init__(self, address, cfg):
+        if pyvisa is None:
+            raise RuntimeError("USB/LAN meters need PyVISA, which isn't available:\n%s" % VISA_ERROR)
+        self.rm = open_resource_manager()
+        self.inst = self.rm.open_resource(address)
+        self.inst.timeout = 3000
+        self.inst.read_termination = "\n"
+        self.inst.write_termination = "\n"
+
+    def write_line(self, text):
+        self.inst.write(text)
+
+    def write_raw(self, data):
+        self.inst.write_raw(data)
+
+    def reset_input(self):
+        pass
+
+    def read_line(self, timeout=None):
+        old = self.inst.timeout
+        if timeout is not None:
+            self.inst.timeout = int(timeout * 1000)
+        try:
+            return self.inst.read().strip()
+        except Exception:
+            return ""
+        finally:
+            self.inst.timeout = old
+
+    def read_until(self, marker, timeout=None):
+        raise MeterError("This meter needs a serial (COM port) connection.")
+
+    def close(self):
+        for obj in (getattr(self, "inst", None), getattr(self, "rm", None)):
+            try:
+                obj.close()
+            except Exception:
+                pass
+
+
+def open_resource_manager():
+    """NI-VISA / Keysight VISA if installed, else the pure-Python backend."""
+    try:
+        return pyvisa.ResourceManager()
+    except Exception:
+        return pyvisa.ResourceManager("@py")
+
+
+def list_visa_resources():
+    if pyvisa is None:
+        return []
+    try:
+        rm = open_resource_manager()
+        found = [r for r in rm.list_resources() if not r.upper().startswith("ASRL")]
+        rm.close()
+        return sorted(found)
+    except Exception:
+        return []
+
+
+# --------------------------------------------------------------------------- meter drivers
+ALL_MODES = tuple(m[0] for m in MODES)
+SCPI_FUNC = {"VDC": "VOLT:DC", "VAC": "VOLT:AC", "ADC": "CURR:DC", "AAC": "CURR:AC",
+             "OHMS": "RES", "FREQ": "FREQ", "CONT": "CONT", "DIODE": "DIOD"}
+NPLC = {"S": 10, "M": 1, "F": 0.2}
+NUM_RE = re.compile(r"[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?")
+
+
+def parse_number(text):
+    m = NUM_RE.search(text)
+    if not m:
+        raise MeterError("Unexpected reply: %r" % text)
+    return float(m.group(0))
+
+
+class MeterDriver:
+    """Base class. Each meter family says what it supports and how to talk to it."""
+    key = ""
+    name = ""
+    tested = False
+    read_only = False                  # handheld meters: the app logs them but can't change their mode
+    connections = ("serial",)          # "serial" and/or "visa" (USB-TMC / LAN)
+    serial_defaults = {"baud": 9600, "bytesize": 8, "parity": "N", "stopbits": 1, "flow": "none",
+                       "ending": "LF", "dtr": None, "rts": None}
+    modes = ALL_MODES
+    ranges = {}                        # mode -> full-scale value of each lockable range
+    has_speed = True
+    fixed_rate_modes = ("CONT", "DIODE", "FREQ")
+    cont_threshold = 10.0              # ohms; default for the continuity panel
+    note = ""                          # setup hint shown in the settings window
+
+    def __init__(self, transport):
+        self.t = transport
+        self.mode = None
+        self.speed = "M"
+        self.range_idx = None
+
+    def ranges_for(self, mode, speed):
+        return self.ranges.get(mode, [])
+
+    def connect(self):
+        """Identify the meter and put it in remote mode. Returns its ID text."""
+        return ""
+
+    def set_mode(self, mode):
+        self.mode = mode
+        self.range_idx = None
+
+    def set_speed(self, code):
+        self.speed = code
+
+    def set_range(self, idx):
+        self.range_idx = idx
+
+    def read(self):
+        """Returns (value, mode). Overload comes back as a huge value (>= OVERLOAD)."""
+        raise NotImplementedError
+
+    def close(self):
+        pass
+
+
+class Fluke45Driver(MeterDriver):
+    """Fluke 8808A (tested) and the Fluke 45 command set: every reply ends with a prompt."""
+    key = "fluke8808a"
+    name = "Fluke 8808A"
+    tested = True
+    ranges = {"VDC": [0.2, 2, 20, 200, 1000],
+              "ADC": [200e-6, 2e-3, 20e-3, 200e-3, 2, 10],
+              "OHMS": [200, 2e3, 20e3, 200e3, 2e6, 20e6, 100e6]}
+    serial_defaults = dict(MeterDriver.serial_defaults, baud=19200, ending="CRLF")
+    cont_threshold = 20.0
+    note = ("Meter: same baud as here (9600 or 19200), 8 data bits, no parity, echo off, print-only rate 0. "
+            "Null-modem cable.")
+
+    def send(self, command):
+        """'=>' OK, '?>' not understood, '!>' could not be carried out."""
+        self.t.reset_input()
+        self.t.write_line(command)
+        raw = self.t.read_until(b">").decode("ascii", "ignore")
+        if not raw.endswith(">"):
+            raise MeterError("No reply to %s. Check the null-modem cable, COM port and baud rate." % command)
+        if raw.endswith("?>"):
+            raise MeterError("Meter did not understand %s" % command)
+        if raw.endswith("!>"):
+            raise MeterError("Meter could not carry out %s" % command)
+        return raw[:-2].strip()
+
+    def sync(self):
+        """Throw away anything still on the line so the first reply lines up."""
+        time.sleep(0.3)
+        self.t.reset_input()
+        self.t.write_raw(b"\r\n")
+        self.t.read_until(b">", timeout=0.5)
+        time.sleep(0.1)
+        self.t.reset_input()
+
+    def connect(self):
+        self.sync()
+        try:
+            idn = self.send("*IDN?")
+        except MeterError:
+            idn = ""
+        lines = [l.strip() for l in idn.replace("\r", "\n").split("\n") if l.strip()]
+        idn = next((l for l in lines if "FLUKE" in l.upper()), lines[-1] if lines else "")
+        self.send("REMS")
+        self.send("FORMAT 1")
+        self.send("TRIGGER 1")
+        return idn
+
+    def set_mode(self, mode):
+        self.send(mode)
+        MeterDriver.set_mode(self, mode)
+
+    def set_speed(self, code):
+        self.speed = code
+        if self.mode in self.fixed_rate_modes:
+            return
+        self.send("RATE " + code)
+
+    def set_range(self, idx):
+        self.range_idx = idx
+        self.send("AUTO" if idx is None else "RANGE %d" % idx)
+
+    def read(self):
+        reply = self.send("MEAS1?")
+        try:
+            return float(reply.split()[-1]), self.mode
+        except (ValueError, IndexError):
+            raise MeterError("Unexpected reply: %r" % reply)
+
+    def close(self):
+        try:
+            self.send("LOCS")
+        except Exception:
+            pass
+
+
+class Fluke45ModelDriver(Fluke45Driver):
+    key = "fluke45"
+    name = "Fluke 45"
+    tested = False
+    serial_defaults = dict(MeterDriver.serial_defaults, baud=9600, ending="CRLF")
+    cont_threshold = 30.0
+    note = "Meter: RS-232 interface on, same baud as here, echo off. Null-modem cable."
+    _fast = {"VDC": [0.3, 3, 30, 300, 1000], "VAC": [0.3, 3, 30, 300, 750],
+             "OHMS": [300, 3e3, 30e3, 300e3, 3e6, 30e6, 300e6], "ADC": [0.03, 0.1, 10], "AAC": [0.03, 0.1, 10]}
+    _slow = {"VDC": [0.1, 1, 10, 100, 1000], "VAC": [0.1, 1, 10, 100, 750],
+             "OHMS": [100, 1e3, 10e3, 100e3, 1e6, 10e6, 100e6], "ADC": [0.01, 0.1, 10], "AAC": [0.01, 0.1, 10]}
+
+    def ranges_for(self, mode, speed):
+        return (self._slow if speed == "S" else self._fast).get(mode, [])
+
+
+class ScpiDriver(MeterDriver):
+    """Standard SCPI bench meters: CONFigure to pick the function, READ? for a reading."""
+    key = "scpi"
+    name = "Generic SCPI meter"
+    connections = ("serial", "visa")
+    remote_cmd = "SYST:REM"            # needed by most SCPI meters on RS-232; errors are ignored
+    err_check = True                   # ask SYST:ERR? after settings, so a refused command is reported
+    read_cmd = "READ?"
+    ack_lines = False                  # Owon: setting commands answer OK / nOK
+    nplc_modes = ("VDC", "ADC", "OHMS")
+    note = "Uses CONF:<function> and READ?. Auto range only; ranges vary by model."
+
+    def cmd(self, text):
+        self.t.reset_input()
+        self.t.write_line(text)
+        if self.ack_lines:
+            r = self.t.read_line(0.5)
+            if r.lower() == "nok":
+                raise MeterError("Meter refused %s" % text)
+
+    def query(self, text):
+        self.t.reset_input()
+        self.t.write_line(text)
+        for _ in range(3):
+            r = self.t.read_line()
+            if not r:
+                raise MeterError("No reply to %s. Check the cable, port or address, and the serial settings." % text)
+            if r.upper() in ("OK", "NOK"):
+                continue
+            return r
+        raise MeterError("No usable reply to %s" % text)
+
+    def check_errors(self, what):
+        if not self.err_check:
+            return
+        try:
+            r = self.query("SYST:ERR?")
+        except MeterError:
+            return
+        try:
+            code = int(float(r.split(",")[0].strip()))
+        except ValueError:
+            return
+        if code != 0:
+            raise MeterError("%s: meter reported %s" % (what, r))
+
+    def connect(self):
+        if self.t.kind == "serial" and self.remote_cmd:
+            try:
+                self.cmd(self.remote_cmd)
+            except MeterError:
+                pass
+        try:
+            self.cmd("*CLS")
+        except MeterError:
+            pass
+        idn = self.query("*IDN?")
+        return idn
+
+    def func(self, mode):
+        return SCPI_FUNC[mode]
+
+    def set_mode(self, mode):
+        self.cmd("CONF:" + self.func(mode))
+        MeterDriver.set_mode(self, mode)
+        self.check_errors(MODE_NAMES[mode])
+
+    def set_speed(self, code):
+        self.speed = code
+        if not self.has_speed or self.mode not in self.nplc_modes:
+            return
+        self.cmd("%s:NPLC %g" % (self.func(self.mode), NPLC[code]))
+        self.check_errors("Speed")
+
+    def set_range(self, idx):
+        table = self.ranges_for(self.mode, self.speed)
+        if not table:
+            return
+        self.range_idx = idx
+        f = self.func(self.mode)
+        self.cmd("%s:RANG:AUTO ON" % f if idx is None else "%s:RANG %g" % (f, table[idx - 1]))
+        self.check_errors("Range")
+
+    def read(self):
+        return parse_number(self.query(self.read_cmd)), self.mode
+
+
+class Keysight34401ADriver(ScpiDriver):
+    key = "34401a"
+    name = "Keysight / Agilent / HP 34401A"
+    connections = ("serial",)
+    serial_defaults = dict(MeterDriver.serial_defaults, baud=9600, bytesize=7, parity="E", stopbits=2,
+                           flow="dsrdtr")
+    ranges = {"VDC": [0.1, 1, 10, 100, 1000], "VAC": [0.1, 1, 10, 100, 750],
+              "ADC": [0.01, 0.1, 1, 3], "AAC": [1, 3], "OHMS": [100, 1e3, 10e3, 100e3, 1e6, 10e6, 100e6]}
+    note = ("Meter: I/O MENU set to RS-232, baud and parity to match here (factory: 9600, even parity, "
+            "7 data bits). Fixed 2 stop bits, DTR/DSR handshake. Null-modem cable. For GPIB use a VISA address.")
+
+
+class KeysightTruevoltDriver(ScpiDriver):
+    key = "truevolt"
+    name = "Keysight 34410A/11A, 34460A/61A/65A/70A"
+    connections = ("visa",)
+    ranges = {"VDC": [0.1, 1, 10, 100, 1000], "VAC": [0.1, 1, 10, 100, 750],
+              "ADC": [100e-6, 1e-3, 10e-3, 0.1, 1, 3], "AAC": [100e-6, 1e-3, 10e-3, 0.1, 1, 3],
+              "OHMS": [100, 1e3, 10e3, 100e3, 1e6, 10e6, 100e6]}
+    note = "USB or LAN. USB needs NI-VISA or Keysight IO Libraries installed; LAN works without them."
+
+
+class Keithley2000Driver(ScpiDriver):
+    key = "keithley2000"
+    name = "Keithley 2000 / 2010 / 2015 / 2016"
+    connections = ("serial", "visa")
+    serial_defaults = dict(MeterDriver.serial_defaults, baud=4800)
+    ranges = {"VDC": [0.1, 1, 10, 100, 1000], "VAC": [0.1, 1, 10, 100, 750],
+              "ADC": [0.01, 0.1, 1, 3], "AAC": [1, 3], "OHMS": [100, 1e3, 10e3, 100e3, 1e6, 10e6, 100e6]}
+    note = ("Meter: SHIFT, RS232: on, baud to match here (factory 4800). Fixed 8 data bits, no parity, "
+            "1 stop bit. Serial needs the SCPI language. GPIB via a VISA address.")
+
+
+class Keithley2100Driver(ScpiDriver):
+    key = "keithley2100"
+    name = "Keithley 2100 / 2110"
+    connections = ("visa",)
+    ranges = {"VDC": [0.1, 1, 10, 100, 1000], "ADC": [0.01, 0.1, 1, 3],
+              "OHMS": [100, 1e3, 10e3, 100e3, 1e6, 10e6, 100e6]}
+    note = "USB. Needs NI-VISA or Keysight IO Libraries installed."
+
+
+class Fluke8845Driver(ScpiDriver):
+    key = "fluke8845a"
+    name = "Fluke 8845A / 8846A, Tektronix DMM4040 / 4050"
+    connections = ("serial", "visa")
+    ranges = {"VDC": [0.1, 1, 10, 100, 1000], "VAC": [0.1, 1, 10, 100, 750],
+              "ADC": [100e-6, 1e-3, 10e-3, 0.1, 0.4, 1, 3, 10],
+              "OHMS": [10, 100, 1e3, 10e3, 100e3, 1e6, 10e6, 100e6, 1e9]}
+    note = ("Meter must be set to the SCPI language (if it's set to Fluke 45 emulation, pick 'Fluke 45' "
+            "instead). RS-232 settings must match here. LAN works through a VISA address.")
+
+
+class SiglentSdmDriver(ScpiDriver):
+    key = "siglent_sdm"
+    name = "Siglent SDM3045X / SDM3055 / SDM3065X"
+    connections = ("visa",)
+    ranges = {"VDC": [0.2, 2, 20, 200, 1000], "ADC": [200e-6, 2e-3, 20e-3, 0.2, 2, 10],
+              "OHMS": [200, 2e3, 20e3, 200e3, 2e6, 10e6, 100e6]}
+    cont_threshold = 50.0
+    note = "USB or LAN. USB needs NI-VISA or Keysight IO Libraries installed; LAN works without them."
+
+
+class RigolDm3058Driver(ScpiDriver):
+    """Rigol's own command set (the meter's default)."""
+    key = "rigol_dm3058"
+    name = "Rigol DM3058 / DM3058E / DM3068"
+    connections = ("serial", "visa")
+    ranges = {"VDC": [0.2, 2, 20, 200, 1000], "ADC": [200e-6, 2e-3, 20e-3, 0.2, 2, 10]}
+    rate_modes = ("VDC", "VAC", "ADC", "AAC", "OHMS")
+    cont_threshold = 50.0
+    remote_cmd = None
+    note = "Uses Rigol's own (default) command set. RS-232 settings must match here; USB needs NI-VISA."
+    _func = {"VDC": "VOLTage:DC", "VAC": "VOLTage:AC", "ADC": "CURRent:DC", "AAC": "CURRent:AC",
+             "OHMS": "RESistance", "FREQ": "FREQuency", "CONT": "CONTinuity", "DIODE": "DIODe"}
+
+    def set_mode(self, mode):
+        self.cmd(":FUNCtion:" + self._func[mode])
+        MeterDriver.set_mode(self, mode)
+        self.check_errors(MODE_NAMES[mode])
+
+    def set_speed(self, code):
+        self.speed = code
+        if self.mode not in self.rate_modes:
+            return
+        self.cmd(":RATE:%s %s" % (self._func[self.mode], code))
+        self.check_errors("Speed")
+
+    def set_range(self, idx):
+        if not self.ranges.get(self.mode):
+            return
+        self.range_idx = idx
+        self.cmd(":MEASure AUTO" if idx is None else ":MEASure:%s %d" % (self._func[self.mode], idx - 1))
+        self.check_errors("Range")
+
+    def read(self):
+        return parse_number(self.query(":MEASure:%s?" % self._func[self.mode])), self.mode
+
+
+class OwonXdmDriver(ScpiDriver):
+    key = "owon_xdm"
+    name = "Owon XDM1041 / XDM1241 / XDM2041 (and rebadges)"
+    connections = ("serial",)
+    serial_defaults = dict(MeterDriver.serial_defaults, baud=115200)
+    remote_cmd = None
+    err_check = False                  # these meters don't answer SYST:ERR?
+    read_cmd = "MEAS1?"
+    ack_lines = True
+    note = ("USB cable shows up as a COM port (install Owon's CH340 driver if needed). 115200 baud. "
+            "Auto range only. Also sold as Multicomp Pro MP730424 and PeakTech 4094/4096.")
+
+    def set_speed(self, code):
+        self.speed = code
+        if self.mode in self.fixed_rate_modes:
+            return
+        self.cmd("RATE " + code)
+
+
+class Fluke28xDriver(MeterDriver):
+    """Fluke 287 / 289 handhelds through the IR USB cable. Read-only: QM gives the main display."""
+    key = "fluke289"
+    name = "Fluke 287 / 289 (IR cable, read-only)"
+    read_only = True
+    has_speed = False
+    serial_defaults = dict(MeterDriver.serial_defaults, baud=115200, ending="CR")
+    note = "Fluke IR USB cable (shows up as a COM port), 115200 baud. Set the function with the meter's dial."
+    UNITS = {"VDC": "VDC", "VAC": "VAC", "ADC": "ADC", "AAC": "AAC", "OHM": "OHMS", "HZ": "FREQ"}
+
+    def _ask(self, command):
+        self.t.reset_input()
+        self.t.write_line(command)
+        ack = self.t.read_line()
+        if ack == "":
+            raise MeterError("No reply to %s. Check the IR cable is clipped on and the meter is on." % command)
+        if ack != "0":
+            raise MeterError("Meter answered %s to %s" % (ack, command))
+        return self.t.read_line()
+
+    def connect(self):
+        return self._ask("ID")
+
+    def set_mode(self, mode):
+        self.mode = mode
+
+    def read(self):
+        r = self._ask("QM")
+        parts = [p.strip() for p in r.split(",")]
+        if len(parts) < 3:
+            raise MeterError("Unexpected reply: %r" % r)
+        mode = self.UNITS.get(parts[1].upper())
+        if mode is None:
+            raise MeterError("This app doesn't log the meter's current function (%s)" % parts[1])
+        if parts[2].upper().startswith("OL") or parts[2].upper() == "OPEN_TC":
+            return 9.9e37, mode
+        return parse_number(parts[0]), mode
+
+
+class Es51922Driver(MeterDriver):
+    """UNI-T UT61E and other ES51922-based meters: they stream 14-byte packets. Read-only."""
+    key = "ut61e"
+    name = "UNI-T UT61E / ES51922 meters (read-only)"
+    read_only = True
+    has_speed = False
+    serial_defaults = dict(MeterDriver.serial_defaults, baud=19200, bytesize=7, parity="O", stopbits=1,
+                           dtr=True, rts=False)
+    note = ("UT-D04 USB or RS-232 cable (shows up as a COM port). 19200 baud, 7 data bits, odd parity; "
+            "DTR on, RTS off powers the cable. Press the meter's RS232 button to start sending.")
+    # exponent for each range digit, per function
+    EXP = {"V": [-4, -3, -2, -1, -5], "uA": [-8, -7], "mA": [-6, -5], "A": [-3], "A_man": [-4, -3, -2, -1, 0],
+           "ohm": [-2, -1, 0, 1, 2, 3, 4], "freq": [-2, -1, 0, 0, 1, 2, 3, 4], "diode": [-4]}
+    FUNC = {0x3B: "V", 0x3D: "uA", 0x3F: "mA", 0x30: "A", 0x39: "A_man", 0x33: "ohm", 0x35: "cont",
+            0x31: "diode", 0x32: "freq"}
+
+    def connect(self):
+        self.read()
+        return "UNI-T / ES51922 meter"
+
+    def set_mode(self, mode):
+        self.mode = mode
+
+    def packet(self):
+        self.t.reset_input()
+        for _ in range(4):
+            raw = self.t.read_until(b"\r\n", timeout=2)
+            if len(raw) >= 14 and raw.endswith(b"\r\n"):
+                return bytearray(raw[-14:])
+        raise MeterError("No data from the meter. Press its RS232 button and check the cable.")
+
+    def read(self):
+        b = self.packet()
+        kind = self.FUNC.get(b[6])
+        if kind is None:
+            raise MeterError("This app doesn't log the meter's current function")
+        status, opt3 = b[7], b[10]
+        if kind == "freq" and status & 0x08:
+            raise MeterError("Duty cycle isn't supported; switch the meter to Hz")
+        ac = bool(opt3 & 0x04)
+        mode = {"V": "VAC" if ac else "VDC", "ohm": "OHMS", "cont": "CONT", "diode": "DIODE",
+                "freq": "FREQ"}.get(kind, "AAC" if ac else "ADC")
+        if status & 0x01:
+            return 9.9e37, mode
+        table = self.EXP["ohm" if kind == "cont" else kind]
+        rng = b[0] - 0x30
+        if not 0 <= rng < len(table):
+            raise MeterError("Unexpected range byte %r" % b[0])
+        try:
+            digits = int(bytes(b[1:6]).decode("ascii"))
+        except ValueError:
+            raise MeterError("Unexpected display digits")
+        value = digits * 10.0 ** table[rng]
+        if status & 0x04:
+            value = -value
+        return value, mode
+
+
+DRIVERS = [Fluke45Driver, Fluke45ModelDriver, Fluke8845Driver, Keysight34401ADriver, KeysightTruevoltDriver,
+           Keithley2000Driver, Keithley2100Driver, SiglentSdmDriver, RigolDm3058Driver, OwonXdmDriver,
+           Fluke28xDriver, Es51922Driver, ScpiDriver]
+DRIVER_BY_KEY = dict((d.key, d) for d in DRIVERS)
+
+
+def driver_label(d):
+    return "%s  %s" % (d.name, "(tested)" if d.tested else "(untested)")
+
+
+# --------------------------------------------------------------------------- meter worker
 class MeterWorker(threading.Thread):
     """Talks to the meter in the background so the window never freezes."""
 
-    def __init__(self, port, baud, mode, speed, range_idx, interval, out_q):
+    def __init__(self, driver_cls, port, cfg, mode, speed, range_idx, interval, out_q):
         threading.Thread.__init__(self)
         self.daemon = True
-        self.port, self.baud = port, baud
+        self.driver_cls = driver_cls
+        self.port, self.cfg = port, cfg
         self.mode, self.speed, self.range_idx = mode, speed, range_idx
         self.interval = interval
         self.out_q = out_q
         self.cmd_q = queue.Queue()
         self.stop_event = threading.Event()
-        self.ser = None
 
-    def _read_prompt(self):
-        buf = b""
-        while True:
-            c = self.ser.read(1)
-            if not c:
-                return buf
-            buf += c
-            if c == b">":
-                return buf
+    def warn(self, text):
+        self.out_q.put(("warn", text))
 
-    def send(self, command):
-        """Send a command, return the reply text. The meter ends every reply with
-        '=>' (OK), '?>' (not understood) or '!>' (could not be carried out)."""
-        self.ser.reset_input_buffer()
-        self.ser.write((command + "\r\n").encode("ascii"))
-        raw = self._read_prompt().decode("ascii", "ignore")
-        if not raw.endswith(">"):
-            raise RuntimeError("No reply to %s. Check the null-modem cable, COM port and baud rate." % command)
-        if raw.endswith("?>"):
-            raise RuntimeError("Meter did not understand %s" % command)
-        if raw.endswith("!>"):
-            raise RuntimeError("Meter could not carry out %s" % command)
-        return raw[:-2].strip()
-
-    def sync(self):
-        """Throw away anything still on the line so the first reply lines up."""
-        old = self.ser.timeout
+    def apply(self, fn, *args):
         try:
-            self.ser.timeout = 0.5
-            time.sleep(0.3)
-            self.ser.reset_input_buffer()
-            self.ser.write(b"\r\n")
-            self._read_prompt()
-            time.sleep(0.1)
-            self.ser.reset_input_buffer()
-        finally:
-            self.ser.timeout = old
+            fn(*args)
+            return True
+        except MeterError as e:
+            self.warn(str(e))
+            return False
 
     def run(self):
+        transport = None
+        drv = None
         try:
-            self.ser = serial.Serial(self.port, self.baud, bytesize=8, parity="N",
-                                     stopbits=1, timeout=3)
+            if is_visa_address(self.port):
+                if "visa" not in self.driver_cls.connections:
+                    raise RuntimeError("%s connects through a COM port, not a USB/LAN address." % self.driver_cls.name)
+                transport = VisaTransport(self.port, self.cfg)
+            else:
+                if "serial" not in self.driver_cls.connections:
+                    raise RuntimeError("%s connects by USB or LAN. Pick its USB0::... or TCPIP::... address."
+                                       % self.driver_cls.name)
+                transport = SerialTransport(self.port, self.cfg)
         except Exception as e:
             self.out_q.put(("error", "Could not open %s:\n%s" % (self.port, e)))
             self.out_q.put(("disconnected", None))
             return
         try:
-            self.sync()
+            drv = self.driver_cls(transport)
             try:
-                idn = self.send("*IDN?")
-            except RuntimeError:
-                idn = ""
-            lines = [l.strip() for l in idn.replace("\r", "\n").split("\n") if l.strip()]
-            idn = next((l for l in lines if "FLUKE" in l.upper()), lines[-1] if lines else "")
-            self.send("REMS")
-            self.send("FORMAT 1")
-            self.send("TRIGGER 1")
-            self.send(self.mode)
-            self.apply_rate()
-            self.apply_range()
+                idn = drv.connect()
+            except MeterError as e:
+                raise RuntimeError(str(e))
+            drv.speed = self.speed
+            if not drv.read_only:
+                self.apply(drv.set_mode, self.mode)
+                self.apply(drv.set_speed, self.speed)
+                if self.range_idx is not None:
+                    self.apply(drv.set_range, self.range_idx)
+            else:
+                drv.mode = self.mode
             self.out_q.put(("connected", idn))
 
             fails = 0
             while not self.stop_event.is_set():
-                self._run_pending_commands()
+                self._run_pending(drv)
                 t0 = clock()
                 try:
-                    reply = self.send("MEAS1?")
-                    value = float(reply.split()[-1])
+                    value, mode = drv.read()
                     fails = 0
-                except (RuntimeError, ValueError, IndexError) as e:
+                except (MeterError, ValueError, IndexError) as e:
                     fails += 1
-                    self.out_q.put(("warn", "Missed a reading: %s" % e))
+                    self.warn("Missed a reading: %s" % e)
                     if fails >= 5:
                         raise RuntimeError("5 readings in a row failed. Last problem: %s" % e)
+                    self.stop_event.wait(0.3)
                     continue
-                self.out_q.put(("reading", time.time(), value, self.mode))
-                interval = min(self.interval, 0.1) if self.mode == "CONT" else self.interval
+                mode = mode or self.mode
+                if drv.read_only and mode != self.mode:
+                    self.mode = mode
+                self.out_q.put(("reading", time.time(), value, mode))
+                interval = min(self.interval, 0.1) if mode == "CONT" else self.interval
                 wait = interval - (clock() - t0)
                 if wait > 0:
                     self.stop_event.wait(wait)
         except Exception as e:
             self.out_q.put(("error", str(e)))
         finally:
-            try:
-                self.send("LOCS")
-            except Exception:
-                pass
-            try:
-                self.ser.close()
-            except Exception:
-                pass
+            if drv is not None:
+                try:
+                    drv.close()
+                except Exception:
+                    pass
+            transport.close()
             self.out_q.put(("disconnected", None))
 
-    def _run_pending_commands(self):
+    def _run_pending(self, drv):
         while True:
             try:
                 kind, arg = self.cmd_q.get_nowait()
             except queue.Empty:
                 return
-            try:
-                if kind == "mode":
-                    self.send(arg)
+            if drv.read_only:
+                continue
+            if kind == "mode":
+                if self.apply(drv.set_mode, arg):
                     self.mode = arg
-                    self.range_idx = None
-                    self.apply_rate()
-                elif kind == "rate":
-                    self.speed = arg
-                    self.apply_rate()
-                elif kind == "range":
-                    self.range_idx = arg
-                    self.apply_range(always=True)
-            except RuntimeError as e:
-                self.out_q.put(("warn", str(e)))
-
-    def apply_rate(self):
-        if self.mode in FIXED_RATE_MODES:
-            return
-        try:
-            self.send("RATE " + self.speed)
-        except RuntimeError as e:
-            self.out_q.put(("warn", "Speed not changed: %s" % e))
-
-    def apply_range(self, always=False):
-        if self.range_idx is None and not always:
-            return
-        try:
-            self.send("AUTO" if self.range_idx is None else "RANGE %d" % self.range_idx)
-        except RuntimeError as e:
-            self.out_q.put(("warn", "Range not changed: %s. For 200 mA and below use the mA jack; "
-                                    "for 2 A and 10 A use the 10 A jack." % e))
+                    self.apply(drv.set_speed, drv.speed)
+            elif kind == "rate":
+                self.apply(drv.set_speed, arg)
+            elif kind == "range":
+                self.apply(drv.set_range, arg)
 
 
 # --------------------------------------------------------------------------- battery
@@ -1447,6 +2019,112 @@ class BatteryDialog:
         self.top.destroy()
 
 
+
+class MeterSettingsDialog:
+    """Connection settings for the selected meter, prefilled with its defaults."""
+    FLOWS = [("none", "None"), ("dsrdtr", "DTR/DSR"), ("rtscts", "RTS/CTS"), ("xonxoff", "XON/XOFF")]
+    LINE = [("default", "Leave as is"), ("on", "On"), ("off", "Off")]
+
+    def __init__(self, app):
+        self.app = app
+        d = self.d = app.driver_cls
+        cfg = app.meter_cfg()
+        top = self.top = tk.Toplevel(app.root, bg=PANEL)
+        top.title("Meter settings - " + d.name)
+        top.transient(app.root)
+        top.resizable(False, False)
+        f = ttk.Frame(top, padding=14)
+        f.pack(fill="both", expand=True)
+        tk.Label(f, text=d.name, bg=PANEL, fg=TEXT, font=(UI, 11, "bold")).grid(row=0, column=0, columnspan=3,
+                                                                                sticky="w")
+        tk.Label(f, text="Tested on real hardware" if d.tested else
+                 "Not tested on real hardware yet - written from the manufacturer's documentation",
+                 bg=PANEL, fg=GREEN if d.tested else ORANGE, font=(UI, 9, "bold")).grid(
+            row=1, column=0, columnspan=3, sticky="w")
+        conns = " and ".join({"serial": "COM port (RS-232 / USB-serial)", "visa": "USB-TMC / LAN address"}[c]
+                             for c in d.connections)
+        ttk.Label(f, text="Connects by: " + conns + (".  Read-only: set its function on the meter."
+                                                     if d.read_only else ""),
+                  style="Dim.TLabel", wraplength=470, justify="left").grid(row=2, column=0, columnspan=3,
+                                                                           sticky="w", pady=(2, 0))
+        if d.note:
+            ttk.Label(f, text=d.note, style="Dim.TLabel", wraplength=470, justify="left").grid(
+                row=3, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        ttk.Separator(f).grid(row=4, column=0, columnspan=3, sticky="ew", pady=10)
+
+        serial_ok = "serial" in d.connections
+        self.vars = {}
+
+        def row(r, label, key, values, value, width=12):
+            ttk.Label(f, text=label).grid(row=r, column=0, sticky="w", pady=2)
+            v = tk.StringVar(value=value)
+            ttk.Combobox(f, textvariable=v, values=values, width=width,
+                         state="readonly" if serial_ok else "disabled").grid(row=r, column=1, sticky="w", padx=6,
+                                                                              pady=2)
+            self.vars[key] = v
+        row(5, "Baud rate", "baud", ["300", "600", "1200", "2400", "4800", "9600", "19200", "38400", "57600",
+                                     "115200"], str(cfg["baud"]))
+        row(6, "Data bits", "bytesize", ["7", "8"], str(cfg["bytesize"]))
+        row(7, "Parity", "parity", ["None", "Even", "Odd"], {"N": "None", "E": "Even", "O": "Odd"}[cfg["parity"]])
+        row(8, "Stop bits", "stopbits", ["1", "2"], str(cfg["stopbits"]))
+        row(9, "Handshake", "flow", [n for _, n in self.FLOWS], dict(self.FLOWS)[cfg["flow"]])
+        row(10, "Line ending", "ending", ["LF", "CR", "CRLF"], cfg["ending"])
+        line = lambda v: "Leave as is" if v is None else ("On" if v else "Off")
+        row(11, "DTR line", "dtr", [n for _, n in self.LINE], line(cfg["dtr"]))
+        row(12, "RTS line", "rts", [n for _, n in self.LINE], line(cfg["rts"]))
+        if not serial_ok:
+            ttk.Label(f, text="(serial settings don't apply to USB/LAN meters)", style="Dim.TLabel").grid(
+                row=5, column=2, sticky="w")
+        ttk.Separator(f).grid(row=13, column=0, columnspan=3, sticky="ew", pady=10)
+        ttk.Label(f, text="Continuity: green below").grid(row=14, column=0, sticky="w")
+        self.cont_var = tk.StringVar(value="%g" % float(cfg["cont_threshold"]))
+        ttk.Entry(f, textvariable=self.cont_var, width=8).grid(row=14, column=1, sticky="w", padx=6)
+        ttk.Label(f, text=OHM + "  (set it to match the meter's beep threshold)", style="Dim.TLabel").grid(
+            row=14, column=2, sticky="w")
+        b = ttk.Frame(f)
+        b.grid(row=15, column=0, columnspan=3, sticky="e", pady=(14, 0))
+        ttk.Button(b, text="Meter defaults", command=self.defaults).pack(side="left", padx=(0, 20))
+        ttk.Button(b, text="Cancel", command=top.destroy).pack(side="left", padx=4)
+        ttk.Button(b, text="Save", style="Accent.TButton", command=self.save).pack(side="left")
+        top.grab_set()
+
+    def defaults(self):
+        d = self.d
+        cfg = dict(d.serial_defaults)
+        self.vars["baud"].set(str(cfg["baud"]))
+        self.vars["bytesize"].set(str(cfg["bytesize"]))
+        self.vars["parity"].set({"N": "None", "E": "Even", "O": "Odd"}[cfg["parity"]])
+        self.vars["stopbits"].set(str(cfg["stopbits"]))
+        self.vars["flow"].set(dict(self.FLOWS)[cfg["flow"]])
+        self.vars["ending"].set(cfg["ending"])
+        for k in ("dtr", "rts"):
+            v = cfg[k]
+            self.vars[k].set("Leave as is" if v is None else ("On" if v else "Off"))
+        self.cont_var.set("%g" % d.cont_threshold)
+
+    def save(self):
+        try:
+            thr = float(self.cont_var.get())
+            if thr <= 0:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("Check the settings", "The continuity threshold must be a positive number.",
+                                 parent=self.top)
+            return
+        rev_flow = dict((n, k) for k, n in self.FLOWS)
+        line = {"Leave as is": None, "On": True, "Off": False}
+        cfg = {"baud": int(self.vars["baud"].get()), "bytesize": int(self.vars["bytesize"].get()),
+               "parity": {"None": "N", "Even": "E", "Odd": "O"}[self.vars["parity"].get()],
+               "stopbits": int(self.vars["stopbits"].get()), "flow": rev_flow[self.vars["flow"].get()],
+               "ending": self.vars["ending"].get(), "dtr": line[self.vars["dtr"].get()],
+               "rts": line[self.vars["rts"].get()], "cont_threshold": thr}
+        self.app.meter_cfgs[self.d.key] = cfg
+        self.app.baud_var.set(str(cfg["baud"]))
+        self.app.save_settings()
+        if self.app.worker is not None:
+            self.app.status_var.set("Settings saved. Disconnect and reconnect to use the new serial settings.")
+        self.top.destroy()
+
 # --------------------------------------------------------------------------- main window
 class App:
     def __init__(self, root):
@@ -1470,6 +2148,10 @@ class App:
         self.mode = "ADC"
         self.range_idx = None
         self.test_mode = "general"      # "general" or "battery"
+        self.driver_cls = Fluke45Driver
+        self.meter_cfgs = {}             # per meter: serial settings and continuity threshold
+        self.untested_ok = set()
+        self.meter_var = tk.StringVar(value=driver_label(Fluke45Driver))
 
         self.port_var = tk.StringVar()
         self.baud_var = tk.StringVar(value="19200")
@@ -1536,23 +2218,29 @@ class App:
         # ---- top bar
         top = ttk.Frame(root, padding=(12, 8), style="Bar.TFrame")
         top.pack(fill="x")
-        ttk.Label(top, text="Port", style="Bar.TLabel").pack(side="left")
-        self.port_box = ttk.Combobox(top, textvariable=self.port_var, width=9)
-        self.port_box.pack(side="left", padx=(5, 3))
-        ttk.Button(top, text="Refresh", command=self.refresh_ports).pack(side="left")
-        ttk.Label(top, text="Baud", style="Bar.TLabel").pack(side="left", padx=(14, 5))
-        ttk.Combobox(top, textvariable=self.baud_var, width=7, state="readonly",
-                     values=["1200", "2400", "4800", "9600", "19200"]).pack(side="left")
-        self.connect_btn = ttk.Button(top, text="Connect", width=13, style="Accent.TButton",
+        ttk.Label(top, text="Meter", style="Bar.TLabel").pack(side="left")
+        self.meter_box = ttk.Combobox(top, textvariable=self.meter_var, state="readonly", width=24,
+                                      values=[driver_label(d) for d in DRIVERS])
+        self.meter_box.pack(side="left", padx=(5, 3))
+        self.meter_box.bind("<<ComboboxSelected>>", lambda e: self.on_meter_selected())
+        ttk.Button(top, text="Settings...", command=lambda: MeterSettingsDialog(self)).pack(side="left")
+        ttk.Label(top, text="Port", style="Bar.TLabel").pack(side="left", padx=(10, 4))
+        self.port_box = ttk.Combobox(top, textvariable=self.port_var, width=11)
+        self.port_box.pack(side="left", padx=(0, 3))
+        ttk.Button(top, text="Refresh", width=7, command=self.refresh_ports).pack(side="left")
+        ttk.Label(top, text="Baud", style="Bar.TLabel").pack(side="left", padx=(10, 4))
+        self.baud_box = ttk.Combobox(top, textvariable=self.baud_var, width=7, state="readonly",
+                                     values=["1200", "2400", "4800", "9600", "19200", "38400", "57600", "115200"])
+        self.baud_box.pack(side="left")
+        self.baud_box.bind("<<ComboboxSelected>>", lambda e: self.on_baud())
+        self.connect_btn = ttk.Button(top, text="Connect", width=11, style="Accent.TButton",
                                       command=self.toggle_connect)
-        self.connect_btn.pack(side="left", padx=14)
-        ttk.Button(top, text="Open log...", command=self.on_open_log).pack(side="left")
-        ttk.Label(top, text="Testing mode", style="Bar.TLabel").pack(side="left", padx=(22, 6))
+        self.connect_btn.pack(side="left", padx=10)
         self.tm_buttons = {}
-        for key, label, color in (("general", "General", BLUE), ("battery", "Battery test", GREEN)):
+        for key, label, color in (("battery", "Battery test", GREEN), ("general", "General", BLUE)):
             b = NeonButton(top, label, lambda k=key: self.set_test_mode(k), color=color, font=(UI, 9), pady=2,
-                           width=12)
-            b.pack(side="left", padx=(0, 4))
+                           width=10)
+            b.pack(side="right", padx=(4, 0))
             self.tm_buttons[key] = b
 
         # ---- status bar (packed before the body so it stays visible)
@@ -1569,10 +2257,7 @@ class App:
         ver = tk.Label(sbar, text="App v%s  |  Python %s" % (APP_VERSION, pyver), bg=PANEL2, fg=FAINT,
                        font=(UI, 8), cursor="hand2")
         ver.pack(side="right", padx=(0, 14))
-        ver.bind("<Button-1>", lambda e: messagebox.showinfo(
-            "Versions", "%s  v%s\n\nPython %s\n%s\n\npyserial %s"
-            % (APP_TITLE, APP_VERSION, pyver, sys.executable,
-               getattr(serial, "__version__", "not installed") if serial else "not installed")))
+        ver.bind("<Button-1>", lambda e: messagebox.showinfo("Versions", version_text()))
         self.rate_label = tk.Label(sbar, text="", bg=PANEL2, fg=DIM, font=(UI, 9))
         self.rate_label.pack(side="right", padx=14)
 
@@ -1667,7 +2352,8 @@ class App:
         self.live_btn = NeonButton(gt, "LIVE", self.on_live, color=GREEN, font=(UI, 9, "bold"), pady=1, width=12)
         self.live_btn.pack(side="left", padx=6)
         ttk.Button(gt, text="Clear graph", command=self.on_clear_graph).pack(side="left", padx=6)
-        ttk.Label(gt, text="Drag: move   Wheel: zoom   Double-click: live",
+        ttk.Button(gt, text="Open log...", command=self.on_open_log).pack(side="left")
+        ttk.Label(gt, text="Drag: move   Wheel: zoom",
                   style="Bar.TLabel").pack(side="right")
 
         # ---- bottom row: battery + tiles
@@ -1719,6 +2405,14 @@ class App:
         if isinstance(data.get("battery_profiles"), dict):
             self.battery_profiles = data["battery_profiles"]
         self.battery_profile = data.get("battery_profile", "")
+        if isinstance(data.get("meter_cfg"), dict):
+            self.meter_cfgs = data["meter_cfg"]
+        elif data.get("baud"):          # settings from v2.1 and earlier: the 8808A's baud
+            self.meter_cfgs = {"fluke8808a": {"baud": int(data["baud"])}}
+        if data.get("meter") in DRIVER_BY_KEY:
+            self.driver_cls = DRIVER_BY_KEY[data["meter"]]
+            self.meter_var.set(driver_label(self.driver_cls))
+        self.baud_var.set(str(self.meter_cfg()["baud"]))
         if data.get("test_mode") in ("general", "battery"):
             self.test_mode = data["test_mode"]
 
@@ -1728,7 +2422,8 @@ class App:
                      "log_every": self.log_every_var.get(), "stop_after": self.stop_after_var.get(),
                      "speed": self.speed_var.get(), "poll": self.poll_var.get(), "window": self.window_var.get(),
                      "battery": self.battery_cfg, "battery_profiles": self.battery_profiles,
-                     "battery_profile": self.battery_profile, "test_mode": self.test_mode})
+                     "battery_profile": self.battery_profile, "test_mode": self.test_mode,
+                     "meter": self.driver_cls.key, "meter_cfg": self.meter_cfgs})
         try:
             with open(os.path.join(self.script_dir, SETTINGS_FILE), "w") as f:
                 json.dump(data, f, indent=2)
@@ -1736,21 +2431,64 @@ class App:
             pass
 
     # ================================================================ connection
+    def meter_cfg(self, key=None):
+        """Serial settings + continuity threshold for a meter: its defaults, then anything the user changed."""
+        d = DRIVER_BY_KEY.get(key, self.driver_cls) if key else self.driver_cls
+        cfg = dict(d.serial_defaults)
+        cfg["cont_threshold"] = d.cont_threshold
+        cfg.update(self.meter_cfgs.get(d.key, {}))
+        return cfg
+
+    def on_baud(self):
+        self.meter_cfgs.setdefault(self.driver_cls.key, {})["baud"] = int(self.baud_var.get())
+        self.save_settings()
+
+    def on_meter_selected(self):
+        label = self.meter_var.get()
+        new = next((d for d in DRIVERS if driver_label(d) == label), self.driver_cls)
+        if new is self.driver_cls:
+            return
+        if self.worker is not None or self.log_file is not None:
+            messagebox.showinfo("Meter in use", "Disconnect (and stop logging) before choosing another meter.")
+            self.meter_var.set(driver_label(self.driver_cls))
+            return
+        self.driver_cls = new
+        self.baud_var.set(str(self.meter_cfg()["baud"]))
+        self.baud_box.config(state="readonly" if "serial" in new.connections else "disabled")
+        if self.mode not in new.modes or (self.test_mode == "battery" and "ADC" not in new.modes):
+            self.mode = "ADC" if "ADC" in new.modes else new.modes[0]
+        self.range_idx = None
+        self.refresh_ports()
+        self.reset_stats()
+        self.graph.clear()
+        self.show_mode()
+        self.apply_test_mode()
+        self.save_settings()
+        if not new.tested:
+            self.status_var.set("%s: written from the manual, not tested on real hardware yet." % new.name)
+
     def refresh_ports(self):
         ports = []
-        if list_ports is not None:
+        d = self.driver_cls
+        if list_ports is not None and "serial" in d.connections:
             try:
                 ports = sorted(p.device for p in list_ports.comports())
             except Exception:
                 ports = []
+        if "visa" in d.connections:
+            ports += list_visa_resources()
         self.port_box["values"] = ports
+        if hasattr(self, "baud_box"):
+            self.baud_box.config(state="readonly" if "serial" in d.connections else "disabled")
         current = self.port_var.get()
         if current and (current in ports or not ports):
             return
-        if DEFAULT_PORT in ports or not ports:
+        if (DEFAULT_PORT in ports or not ports) and "serial" in d.connections:
             self.port_var.set(DEFAULT_PORT)
-        else:
+        elif ports:
             self.port_var.set(ports[0])
+        else:
+            self.port_var.set("TCPIP::192.168.1.100::INSTR")
 
     def toggle_connect(self):
         if self.worker is not None:
@@ -1763,19 +2501,29 @@ class App:
             return
         port = self.port_var.get().strip()
         if not port:
-            messagebox.showerror("No port", "Pick the COM port of your USB-RS232 adapter.")
+            messagebox.showerror("No port", "Pick the meter's COM port, or its USB0::... / TCPIP::... address.")
             return
+        d = self.driver_cls
+        if not d.tested and d.key not in self.untested_ok:
+            if not messagebox.askokcancel(
+                    "Untested meter",
+                    "%s support was written from the manufacturer's documentation but hasn't been tested "
+                    "on a real meter yet (only the Fluke 8808A has been).\n\nCompare the first readings with "
+                    "the meter's own display. Continue?" % d.name):
+                return
+            self.untested_ok.add(d.key)
         if self.viewing_file:
             self.viewing_file = None
             self.graph.clear()
             self.battery.reset()
             self.reset_stats()
             self.show_mode()
-        self.worker = MeterWorker(port, int(self.baud_var.get()), self.mode, self.speed_var.get(),
+        cfg = self.meter_cfg()
+        self.worker = MeterWorker(d, port, cfg, self.mode, self.speed_var.get(),
                                   self.range_idx, self.get_poll(), self.out_q)
         self.worker.start()
         self.connect_btn.config(text="Disconnect", style="Stop.TButton")
-        self.status_var.set("Connecting to %s at %s baud..." % (port, self.baud_var.get()))
+        self.status_var.set("Connecting to %s on %s..." % (d.name, port))
         self.save_settings()
 
     def get_poll(self):
@@ -1792,6 +2540,8 @@ class App:
     def on_mode_button(self, mode, force=False):
         if mode == self.mode:
             return True
+        if self.driver_cls.read_only or mode not in self.driver_cls.modes:
+            return False
         if self.test_mode == "battery" and not force:
             return False
         if (mode in CURRENT_MODES) != (self.mode in CURRENT_MODES):
@@ -1821,7 +2571,12 @@ class App:
         if self.log_file is not None:
             messagebox.showinfo("Logging in progress", "Stop logging before switching testing mode.")
             return
-        if key == "battery" and self.mode != "ADC":
+        if key == "battery" and "ADC" not in self.driver_cls.modes:
+            messagebox.showinfo("No DC current", "%s can't measure DC current." % self.driver_cls.name)
+            return
+        if key == "battery" and self.mode != "ADC" and self.driver_cls.read_only:
+            pass                                    # the meter's dial decides; counting starts in DC amps
+        elif key == "battery" and self.mode != "ADC":
             if self.viewing_file:
                 messagebox.showinfo("Not a current log", "Battery test needs a DC Amps log. "
                                                          "This file is %s." % MODE_NAMES[self.mode])
@@ -1836,8 +2591,9 @@ class App:
         battery = self.test_mode == "battery"
         for k, b in self.tm_buttons.items():
             b.set_active(k == self.test_mode)
+        d = self.driver_cls
         for cmd, b in self.mode_buttons.items():
-            b.set_enabled(not battery or cmd == "ADC")
+            b.set_enabled(cmd in d.modes and not d.read_only and (not battery or cmd == "ADC"))
         self.show_mode()
         # bottom row: battery panel + 2x2 tiles, or 4 tiles in a row
         for t in self.tiles.values():
@@ -1867,24 +2623,41 @@ class App:
             self.log_btn.config(text="Start battery test" if battery else "Start logging")
         self.refresh_battery()
 
+    def follow_meter_mode(self, mode):
+        """A read-only (handheld) meter changed function with its dial: follow it."""
+        if self.bucket is not None:
+            self.flush_bucket()
+        self.mode = mode
+        self.range_idx = None
+        self.battery.gap()
+        self.reset_stats()
+        self.graph.clear()
+        self.show_mode()
+        self.apply_test_mode()
+
     def show_mode(self):
         mode = self.mode
         color = MODE_COLORS[mode]
         for cmd, b in self.mode_buttons.items():
             b.set_active(cmd == mode, MODE_COLORS[cmd])
-        fixed = mode in FIXED_RATE_MODES
+        d = self.driver_cls
+        fixed = mode in d.fixed_rate_modes or not d.has_speed or d.read_only
         for rb in self.speed_buttons:
             rb.config(state="disabled" if fixed else "normal")
-        self.speed_note.config(text="fixed in this mode" if fixed else "")
-        if mode in RANGES:
-            self.range_box.config(values=["Auto"] + [range_text(r, MODE_UNITS[mode]) for r in RANGES[mode]],
+        self.speed_note.config(text="on meter" if d.read_only else
+                               ("fixed in this mode" if fixed else ""))
+        table = self.range_table()
+        if table and not d.read_only:
+            self.range_box.config(values=["Auto"] + [range_text(r, MODE_UNITS[mode]) for r in table],
                                   state="readonly")
             self.range_note.config(text="lock it for battery tests" if mode == "ADC" else "")
         else:
             self.range_box.config(values=["Auto"], state="disabled")
-            self.range_note.config(text="auto only in this mode")
+            self.range_note.config(text="set on the meter" if d.read_only else "auto only here")
+        if self.range_idx is not None and self.range_idx > len(table):
+            self.range_idx = None
         self.range_var.set("Auto" if self.range_idx is None else
-                           range_text(RANGES[mode][self.range_idx - 1], MODE_UNITS[mode]))
+                           range_text(table[self.range_idx - 1], MODE_UNITS[mode]))
         self.graph.set_mode(MODE_UNITS[mode], color, MODE_NAMES[mode])
         self.panel.set(mode=mode, color=color, text="----", over=False, beep=False, sub="", time="",
                        frac=None, scale="", right=self.range_header())
@@ -1892,18 +2665,24 @@ class App:
         self.update_stats()
         self.refresh_battery()
 
+    def range_table(self, mode=None):
+        return self.driver_cls(None).ranges_for(mode or self.mode, self.speed_var.get())
+
     def range_header(self):
-        if self.mode in FIXED_RATE_MODES:
+        if self.driver_cls.read_only:
+            return "READ-ONLY"
+        if self.mode in self.driver_cls.fixed_rate_modes:
             return ""
         if self.range_idx is None:
             return "AUTO"
-        return u"LOCK " + range_text(RANGES[self.mode][self.range_idx - 1], MODE_UNITS[self.mode])
+        return u"LOCK " + range_text(self.range_table()[self.range_idx - 1], MODE_UNITS[self.mode])
 
     def on_range(self):
         label = self.range_var.get()
         idx = None
-        if self.mode in RANGES and label != "Auto":
-            labels = [range_text(r, MODE_UNITS[self.mode]) for r in RANGES[self.mode]]
+        table = self.range_table()
+        if table and label != "Auto":
+            labels = [range_text(r, MODE_UNITS[self.mode]) for r in table]
             if label in labels:
                 idx = labels.index(label) + 1
         self.range_idx = idx
@@ -1915,6 +2694,17 @@ class App:
     def on_speed(self):
         if self.worker is not None:
             self.worker.cmd_q.put(("rate", self.speed_var.get()))
+        if self.driver_cls is Fluke45ModelDriver:      # the Fluke 45's ranges depend on its speed
+            self.show_mode_ranges()
+
+    def show_mode_ranges(self):
+        table = self.range_table()
+        if table and not self.driver_cls.read_only:
+            self.range_box.config(values=["Auto"] + [range_text(r, MODE_UNITS[self.mode]) for r in table])
+            if self.range_idx is not None:
+                self.range_var.set(range_text(table[self.range_idx - 1], MODE_UNITS[self.mode]))
+        self.panel.set(right=self.range_header())
+        self.panel_dirty = True
 
     def on_poll(self):
         v = self.get_poll()
@@ -2379,8 +3169,10 @@ class App:
             self.rate_t = clock()
             if len(self.graph.times):
                 self.graph.add_marker(time.time(), "RECONNECTED", BLUE)
-            self.status_var.set("Connected  -  %s  -  %s @ %s baud" % (msg[1] or "meter", self.port_var.get(),
-                                                                         self.baud_var.get()))
+            port = self.port_var.get()
+            where = port if is_visa_address(port) else "%s @ %s baud" % (port, self.baud_var.get())
+            self.status_var.set("Connected  -  %s  -  %s%s" % (msg[1] or self.driver_cls.name, where,
+                                                              "" if self.driver_cls.tested else "  -  untested meter"))
         elif kind == "warn":
             self.status_var.set(msg[1])
         elif kind == "error":
@@ -2400,11 +3192,11 @@ class App:
             self.panel_dirty = True
 
     def full_scale(self, value):
-        table = BAR_RANGES.get(self.mode)
+        table = self.range_table()
         if not table:
             return None
-        if self.range_idx and self.mode in RANGES:
-            return RANGES[self.mode][self.range_idx - 1]
+        if self.range_idx:
+            return table[self.range_idx - 1]
         for r in table:
             if abs(value) <= r:
                 return r
@@ -2412,15 +3204,18 @@ class App:
 
     def on_reading(self, wall, value, mode):
         if mode != self.mode:
-            return                      # reading from before a mode switch
+            if not self.driver_cls.read_only:
+                return                  # reading from before a mode switch
+            self.follow_meter_mode(mode)    # handheld meter: its dial changed function
         self.rate_n += 1
         unit = MODE_UNITS[mode]
         over = abs(value) >= OVERLOAD
         stamp = datetime.datetime.fromtimestamp(wall).strftime("%H:%M:%S")
         if mode == "CONT":
-            beep = (not over) and value < CONT_THRESHOLD
+            thr = float(self.meter_cfg().get("cont_threshold", 10))
+            beep = (not over) and value < thr
             self.panel.set(text="OPEN" if over else si_format(value, unit), over=False, beep=beep,
-                           sub="CONNECTED  (under 20 %s)" % OHM if beep else "OPEN", time=stamp, frac=None)
+                           sub="CONNECTED  (under %g %s)" % (thr, OHM) if beep else "OPEN", time=stamp, frac=None)
         else:
             fs = None if over else self.full_scale(value)
             sub = ""
@@ -2433,7 +3228,7 @@ class App:
             if self.range_idx and time.time() - self.last_over_warn > 5:
                 self.last_over_warn = time.time()
                 self.status_var.set("Reading is over the locked %s range - pick a higher range."
-                                    % range_text(RANGES[mode][self.range_idx - 1], unit))
+                                    % range_text(self.range_table()[self.range_idx - 1], unit))
         else:
             self._add_stat(value, wall)
             self.graph.add(wall, value)
@@ -2478,7 +3273,28 @@ class App:
         self.root.destroy()
 
 
+def version_text():
+    lines = ["%s  v%s" % (APP_TITLE, APP_VERSION), "",
+             "Python %d.%d.%d" % sys.version_info[:3], sys.executable, "",
+             "pyserial %s" % (getattr(serial, "__version__", "?") if serial else "not available: " + SERIAL_ERROR)]
+    if pyvisa is None:
+        lines.append("PyVISA not available (USB-TMC / LAN meters disabled): " + VISA_ERROR)
+    else:
+        backend = "none"
+        try:
+            rm = open_resource_manager()
+            backend = str(rm.visalib)
+            rm.close()
+        except Exception as e:
+            backend = "error: %s" % e
+        lines.append("PyVISA %s, backend: %s" % (getattr(pyvisa, "__version__", "?"), backend))
+    return "\n".join(lines)
+
+
 def main():
+    if "--versions" in sys.argv:
+        print(version_text())
+        return
     root = tk.Tk()
     App(root)
     root.mainloop()

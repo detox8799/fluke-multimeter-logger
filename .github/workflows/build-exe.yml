@@ -18,9 +18,9 @@ jobs:
         with:
           python-version: "3.13"
       - name: Install build tools
-        run: python -m pip install --upgrade pyinstaller pyserial
+        run: python -m pip install --upgrade pyinstaller pyserial pyvisa pyvisa-py
       - name: Build the .exe
-        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name "Fluke 8808A Meter" --icon fluke8808a.ico --add-data "fluke8808a.ico;." fluke8808a_gui.py
+        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name "Fluke 8808A Meter" --icon fluke8808a.ico --add-data "fluke8808a.ico;." --hidden-import pyvisa_py --collect-submodules pyvisa_py --collect-submodules pyvisa --copy-metadata pyvisa --copy-metadata pyvisa-py fluke8808a_gui.py
       - name: Upload build
         uses: actions/upload-artifact@v4
         with:
@@ -45,6 +45,7 @@ jobs:
           overwrite_files: true
           body: |
             Download **Fluke 8808A Meter.exe** below, put it in any folder and double-click it. No Python needed.
+            Only tested on the Fluke 8808A. Other meters were written from their manuals and are untested: compare the first readings with the meter's display.
             Settings and logs are saved next to the .exe.
             Windows may say "Windows protected your PC" the first time (the app isn't code-signed): click More info, then Run anyway.
           files: dist/Fluke 8808A Meter.exe

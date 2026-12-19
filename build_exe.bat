@@ -3,12 +3,12 @@ rem Builds "Fluke 8808A Meter.exe": a stand-alone app that runs without Python i
 rem Double-click this file. The finished .exe appears in the "dist" folder.
 cd /d "%~dp0"
 echo.
-echo === Installing build tools (PyInstaller, pyserial) ===
-py -m pip install --upgrade pyinstaller pyserial
+echo === Installing build tools (PyInstaller, pyserial, PyVISA) ===
+py -m pip install --upgrade pyinstaller pyserial pyvisa pyvisa-py
 if errorlevel 1 goto :fail
 echo.
 echo === Building the app (about a minute) ===
-py -m PyInstaller --noconfirm --clean --onefile --windowed --name "Fluke 8808A Meter" --icon fluke8808a.ico --add-data "fluke8808a.ico;." fluke8808a_gui.py
+py -m PyInstaller --noconfirm --clean --onefile --windowed --name "Fluke 8808A Meter" --icon fluke8808a.ico --add-data "fluke8808a.ico;." --hidden-import pyvisa_py --collect-submodules pyvisa_py --collect-submodules pyvisa --copy-metadata pyvisa --copy-metadata pyvisa-py fluke8808a_gui.py
 if errorlevel 1 goto :fail
 echo.
 echo === Done ===

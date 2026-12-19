@@ -1,6 +1,9 @@
 # Fluke 8808A logger
 
-Read, graph and log measurements from a **Fluke 8808A** bench multimeter over its RS-232 port.
+Read, graph and log measurements from a **Fluke 8808A** bench multimeter, and many other RS-232, USB and LAN multimeters.
+
+> [!WARNING]
+> **Only tested on the Fluke 8808A.** Support for every other meter listed below was written from the manufacturer's documentation and checked against simulated meters, but **has not been tested on real hardware**. Compare the first readings with the meter's own display. If something doesn't work, please open an issue with the meter model and the message shown in the app.
 
 ![screenshot](screenshot.png)
 
@@ -17,26 +20,51 @@ To build it yourself, double-click **`build_exe.bat`** (needs Python on the PC t
 | File | What it is |
 |---|---|
 | `fluke8808a_gui.py` | Desktop app: live reading, mode buttons, graph, min/max/average, CSV logging |
-| `fluke8808a_logger.py` | Minimal command-line logger: DC amps to CSV |
+| `fluke8808a_logger.py` | Minimal command-line logger: DC amps to CSV (Fluke 8808A only) |
 | `build_exe.bat` | Builds the stand-alone `Fluke 8808A Meter.exe` |
 | `fluke8808a.ico` | App icon |
 
-Both need Python 3.8 or newer and [pyserial](https://pypi.org/project/pyserial/).
+Both need Python 3.8 or newer and [pyserial](https://pypi.org/project/pyserial/). USB/LAN meters also need [PyVISA](https://pypi.org/project/PyVISA/) and pyvisa-py (`py -m pip install pyvisa pyvisa-py`); the .exe already includes them.
 
-## Setup
+## Supported meters
+
+| Meter | Connection | Control from the app | Status |
+|---|---|---|---|
+| **Fluke 8808A** | RS-232 | Full | **Tested** |
+| Fluke 45 | RS-232 | Full | Untested |
+| Fluke 8845A / 8846A, Tektronix DMM4040 / DMM4050 (SCPI mode) | RS-232, LAN | Full | Untested |
+| Keysight / Agilent / HP 34401A | RS-232 | Full | Untested |
+| Keysight 34410A / 34411A, 34460A / 34461A / 34465A / 34470A | USB, LAN | Full | Untested |
+| Keithley 2000 / 2010 / 2015 / 2016 | RS-232, GPIB* | Full | Untested |
+| Keithley 2100 / 2110 | USB | Full | Untested |
+| Siglent SDM3045X / SDM3055 / SDM3065X | USB, LAN | Full | Untested |
+| Rigol DM3058 / DM3058E / DM3068 | RS-232, USB | Full (range lock: DC V, DC A) | Untested |
+| Owon XDM1041 / XDM1241 / XDM2041 (also Multicomp Pro MP730424, PeakTech 4094/4096) | USB (virtual COM port) | Mode and speed; auto range | Untested |
+| Fluke 287 / 289 | IR USB cable | Read-only (use the dial) | Untested |
+| UNI-T UT61E and other ES51922-based meters | UT-D04 USB / RS-232 cable | Read-only (use the dial) | Untested |
+| Other SCPI meters (`CONF:<function>` / `READ?`) | RS-232, USB, LAN | Mode and speed; auto range | Untested |
+
+\* GPIB through a VISA address (needs a GPIB adapter and NI-VISA or Keysight IO Libraries).
+
+**Connections**
+- **RS-232 / USB-serial**: pick the COM port. Pick the meter first: the app fills in its usual serial settings (baud, data bits, parity, stop bits, handshake, line ending), which you can change under **Settings...**.
+- **USB (USB-TMC)**: install the free **NI-VISA** or **Keysight IO Libraries Suite**, then pick the meter's `USB0::...` address from the Port list.
+- **LAN**: type the address into Port, e.g. `TCPIP::192.168.1.50::INSTR`. No extra software needed.
+
+
 
 1. **Cable:** a USB-to-RS232 adapter, then a **null-modem** cable (or null-modem adapter) to the meter's rear DB-9 port. A straight-through cable will not work.
 2. **Meter RS-232 settings:** 19200 baud (the app's default; 9600 also works) (SHIFT, then PRINT/BAUD; RANGE confirms, hold RANGE to save), 8 data bits, no parity, echo off, print-only rate 0. Set the same baud in the app.
-3. **Install pyserial:**
+3. **Install pyserial** (and PyVISA for USB/LAN meters):
    ```
-   py -m pip install pyserial
+   py -m pip install pyserial pyvisa pyvisa-py
    ```
 4. **Run:**
    ```
    py fluke8808a_gui.py
    ```
    On Windows you can also double-click `Start Fluke 8808A.bat`, which starts the app with the same Python as `py`.
-   Pick the adapter's COM port (Windows Device Manager → Ports) and click **Connect**.
+   Pick your **Meter**, then its COM port (Windows Device Manager → Ports) or USB/LAN address, and click **Connect**.
 
 ## App features
 
