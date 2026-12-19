@@ -48,6 +48,7 @@ except Exception as _e:
 
 clock = time.monotonic
 
+APP_VERSION = "2.0"
 APP_TITLE = "Fluke 8808A Meter"
 DEFAULT_PORT = "COM7"
 SETTINGS_FILE = "fluke8808a_settings.json"
@@ -1393,7 +1394,7 @@ class BatteryDialog:
 class App:
     def __init__(self, root):
         self.root = root
-        root.title(APP_TITLE)
+        root.title("%s  v%s" % (APP_TITLE, APP_VERSION))
         root.configure(bg=BG)
         root.geometry("1320x830")
         root.minsize(1180, 780)
@@ -1503,6 +1504,14 @@ class App:
                                   font=(LCD, 13, "bold"), padx=8)
         self.lcd_timer.pack(side="right", padx=(6, 12), pady=3)
         tk.Label(sbar, text="LOG", bg=PANEL2, fg=FAINT, font=(UI, 8, "bold")).pack(side="right")
+        pyver = "%d.%d.%d" % sys.version_info[:3]
+        ver = tk.Label(sbar, text="App v%s  |  Python %s" % (APP_VERSION, pyver), bg=PANEL2, fg=FAINT,
+                       font=(UI, 8), cursor="hand2")
+        ver.pack(side="right", padx=(0, 14))
+        ver.bind("<Button-1>", lambda e: messagebox.showinfo(
+            "Versions", "%s  v%s\n\nPython %s\n%s\n\npyserial %s"
+            % (APP_TITLE, APP_VERSION, pyver, sys.executable,
+               getattr(serial, "__version__", "not installed") if serial else "not installed")))
         self.rate_label = tk.Label(sbar, text="", bg=PANEL2, fg=DIM, font=(UI, 9))
         self.rate_label.pack(side="right", padx=14)
 
