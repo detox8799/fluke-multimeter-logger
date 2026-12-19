@@ -6,7 +6,7 @@ Read, graph and log measurements from a **Fluke 8808A** bench multimeter over it
 
 ## Download (no Python needed)
 
-Get **`Fluke 8808A Meter.exe`** from the [Releases](../../releases) page, or from the latest run on the [Actions](../../actions) tab (open the run, then download *Fluke-8808A-Meter-exe* under Artifacts). Put it in any folder and double-click it. Settings and logs are saved next to the .exe.
+Get **`Fluke 8808A Meter.exe`** from the [Releases](../../releases/latest) page (it is rebuilt automatically on every update). Put it in any folder and double-click it. Settings and logs are saved next to the .exe.
 
 Windows may show "Windows protected your PC" the first time, because the app isn't code-signed: click **More info → Run anyway**.
 
