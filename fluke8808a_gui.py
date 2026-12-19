@@ -48,7 +48,7 @@ except Exception as _e:
 
 clock = time.monotonic
 
-APP_VERSION = "2.0"
+APP_VERSION = "2.1"
 APP_TITLE = "Fluke 8808A Meter"
 DEFAULT_PORT = "COM7"
 SETTINGS_FILE = "fluke8808a_settings.json"
@@ -198,6 +198,7 @@ BATTERY_DEFAULTS = {
     "capacity_mah": 1300.0, "voltage": 3.7, "start_pct": 100.0, "usable_pct": 100.0,
     "recent_min": 10.0, "warn_pct": 10.0,
     "shutoff_on": True, "shutoff_ma": 0.2, "shutoff_s": 60.0, "shutoff_stop_log": True,
+    "current_sign": 1,      # 1: positive reading = discharging; -1: leads the other way round
 }
 
 # ---- log file naming
@@ -312,6 +313,19 @@ def open_csv(path):
 
 def open_csv_read(path):
     return open(path, "r", newline="", encoding="utf-8-sig")
+
+
+def app_dir():
+    """Folder for settings and logs: next to the .exe when packaged, else next to this script."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def resource_path(name):
+    """A file bundled with the app (inside the .exe when packaged)."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, name)
 
 
 def open_with_default_app(path):
@@ -486,15 +500,18 @@ class MeterWorker(threading.Thread):
 
 # --------------------------------------------------------------------------- battery
 class BatteryMeter:
-    """Counts charge used (mAh) from DC current readings and estimates what's left."""
+    """Counts charge (mAh) from DC current readings: discharging uses it up, charging puts it back."""
 
     def __init__(self, cfg):
         self.cfg = cfg
         self.reset()
 
     def reset(self):
-        self.used_mah = 0.0
-        self.last = None              # (wall, amps)
+        self.used_mah = 0.0           # net: taken out minus put back in
+        self.out_mah = 0.0            # total taken out (discharging)
+        self.in_mah = 0.0             # total put back (charging)
+        self.last = None              # (wall, discharge current in A; negative while charging)
+        self.last_d = None
         self.start_wall = None
         self.now_wall = None
         self.hist_t = []              # one sample per second: time and mAh used
@@ -510,18 +527,29 @@ class BatteryMeter:
         self.last = None
 
     def add(self, wall, amps):
-        a = abs(amps)
+        d = amps * (-1 if self.cfg.get("current_sign", 1) < 0 else 1)   # + discharging, - charging
+        a = abs(d)
         if self.start_wall is None:
             self.start_wall = wall
         if self.last is not None:
             dt = wall - self.last[0]
             if 0 < dt <= 10:
-                self.used_mah += (self.last[1] + a) / 2.0 * dt / 3.6      # A*s -> mAh
+                dq = (self.last[1] + d) / 2.0 * dt / 3.6      # A*s -> mAh
+                if dq >= 0:
+                    self.out_mah += dq
+                else:
+                    self.in_mah -= dq
+                self.used_mah += dq
+                # a battery can't hold more than full: a real charger stops at 100%
+                floor = self.start_mah() - self.total_mah()
+                if self.used_mah < floor:
+                    self.used_mah = floor
             elif dt > 10:
                 self.unmeasured_s += dt
         elif self.now_wall is not None and wall - self.now_wall > 10:
             self.unmeasured_s += wall - self.now_wall
-        self.last = (wall, a)
+        self.last = (wall, d)
+        self.last_d = d
         self.now_wall = wall
         if not self.hist_t or wall - self.hist_t[-1] >= 1.0:
             self.hist_t.append(wall)
@@ -545,12 +573,18 @@ class BatteryMeter:
                         w0, q0 = self.low_since
                         self.stopped = (w0, q0, w0 - self.start_wall)
                         event = "stopped"
-        if not self.warned and self.cfg.get("warn_pct"):
+        if self.cfg.get("warn_pct"):
             p = self.percent()
-            if p is not None and p <= self.cfg["warn_pct"]:
+            if p is not None and not self.warned and p <= self.cfg["warn_pct"] and not self.charging():
                 self.warned = True
                 event = event or "low"
+            elif p is not None and self.warned and p > self.cfg["warn_pct"] + 5:
+                self.warned = False          # charged back up: warn again next time it runs low
         return event
+
+    def charging(self):
+        thr = max(self.cfg.get("shutoff_ma", 0.2), 0.05) / 1000.0
+        return self.last_d is not None and self.last_d < -thr
 
     # ---- derived numbers
     def total_mah(self):
@@ -560,7 +594,7 @@ class BatteryMeter:
         return self.total_mah() * self.cfg["start_pct"] / 100.0
 
     def remaining_mah(self):
-        return max(0.0, self.start_mah() - self.used_mah)
+        return min(self.total_mah(), max(0.0, self.start_mah() - self.used_mah))
 
     def percent(self):
         t = self.total_mah()
@@ -588,6 +622,12 @@ class BatteryMeter:
         if not ma or ma <= 0:
             return None
         return self.remaining_mah() / ma
+
+    def hours_to_full(self, ma):
+        """ma is the net rate (negative while charging)."""
+        if not ma or ma >= 0:
+            return None
+        return (self.total_mah() - self.remaining_mah()) / -ma
 
 
 # --------------------------------------------------------------------------- graph
@@ -1050,7 +1090,7 @@ class ReadingPanel(tk.Canvas):
 
 # --------------------------------------------------------------------------- battery panel
 class BatteryPanel(tk.Canvas):
-    H = 222
+    H = 238
 
     def __init__(self, master):
         tk.Canvas.__init__(self, master, height=self.H, width=350, bg=PANEL, highlightthickness=0, bd=0)
@@ -1074,6 +1114,8 @@ class BatteryPanel(tk.Canvas):
             col = YELLOW
         else:
             col = RED
+        if info.get("charging"):
+            col = BLUE
         if not active:
             col = blend(col, PANEL, 0.35)
         draw_lcd_bar(c, 8, 8, w - 8, 34, "Battery", info.get("title", ""), fg=col)
@@ -1093,7 +1135,8 @@ class BatteryPanel(tk.Canvas):
         for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
             c.create_text(tx + dx, 66 + dy, text=ptxt, anchor="w", fill=blend(col, PANEL, 0.75), font=(MONO, 24, "bold"))
         c.create_text(tx, 66, text=ptxt, anchor="w", fill=col, font=(MONO, 24, "bold"))
-        c.create_text(tx + 2, 94, text=info.get("pct_note", "remaining"), anchor="w", fill=DIM, font=(UI, 8))
+        c.create_text(tx + 2, 94, text=info.get("pct_note", "remaining"), anchor="w",
+                      fill=BLUE if info.get("charging") else DIM, font=(UI, 8, "bold" if info.get("charging") else ""))
         rows = info.get("rows", [])
         y = 118
         for label, value, vcol in rows:
@@ -1304,11 +1347,23 @@ class BatteryDialog:
                 tk.Label(f, textvariable=self.energy, bg=PANEL, fg=CYAN, font=(MONO, 9)).grid(
                     row=r, column=1, columnspan=2, sticky="w", padx=6)
                 r += 1
+        ttk.Separator(f).grid(row=r, column=0, columnspan=3, sticky="ew", pady=8)
+        r += 1
+        ttk.Label(f, text="Current direction").grid(row=r, column=0, sticky="w")
+        self.dir_choices = ["Positive reading = discharging (normal)",
+                            "Negative reading = discharging (leads reversed)"]
+        self.dir_var = tk.StringVar(value=self.dir_choices[0 if cfg.get("current_sign", 1) >= 0 else 1])
+        ttk.Combobox(f, textvariable=self.dir_var, values=self.dir_choices, state="readonly", width=40).grid(
+            row=r, column=1, columnspan=2, sticky="w", padx=6)
+        r += 1
+        ttk.Label(f, text="Charging (the opposite sign) adds charge back, up to 100%.", style="Dim.TLabel").grid(
+            row=r, column=1, columnspan=2, sticky="w", padx=6)
+        r += 1
         self.stop_log = tk.BooleanVar(value=bool(cfg.get("shutoff_stop_log")))
         ttk.Checkbutton(f, text="Stop logging when the device turns off", variable=self.stop_log).grid(
             row=r, column=0, columnspan=3, sticky="w", pady=(4, 0))
         r += 1
-        ttk.Label(f, text="Charge used is counted from DC current while in DC Amps mode.\n"
+        ttk.Label(f, text="Charge is counted from DC current in Battery test mode.\n"
                           "Wh uses the nominal voltage, since the meter measures current only.",
                   style="Dim.TLabel").grid(row=r, column=0, columnspan=3, sticky="w", pady=(10, 0))
         r += 1
@@ -1335,6 +1390,7 @@ class BatteryDialog:
             cfg[key] = v
         cfg["shutoff_on"] = bool(self.shut_on.get())
         cfg["shutoff_stop_log"] = bool(self.stop_log.get())
+        cfg["current_sign"] = 1 if self.dir_var.get() == self.dir_choices[0] else -1
         return cfg
 
     def refresh_energy(self):
@@ -1353,6 +1409,7 @@ class BatteryDialog:
                 self.vars[key].set("%g" % p[key])
         self.shut_on.set(bool(p.get("shutoff_on", True)))
         self.stop_log.set(bool(p.get("shutoff_stop_log", True)))
+        self.dir_var.set(self.dir_choices[0 if p.get("current_sign", 1) >= 0 else 1])
         self.refresh_energy()
 
     def save_profile(self):
@@ -1401,7 +1458,11 @@ class App:
         init_fonts(root)
         setup_style(root)
 
-        self.script_dir = os.path.dirname(os.path.abspath(__file__))
+        self.script_dir = app_dir()
+        try:
+            root.iconbitmap(default=resource_path("fluke8808a.ico"))
+        except Exception:
+            pass
         self.out_q = queue.Queue()
         self.worker = None
         self.connected = False
@@ -1937,28 +1998,42 @@ class App:
         avg = b.avg_ma()
         rec = b.recent_ma()
         v = cfg["voltage"]
-        used = b.used_mah
         left = b.remaining_mah()
-        hl_avg = b.hours_left(avg)
-        hl_rec = b.hours_left(rec)
-        rows = [
-            ("Used", "%8.1f mAh   %6.3f Wh" % (used, used * v / 1000.0), None),
-            ("Left", "%8.1f mAh   %6.3f Wh" % (left, left * v / 1000.0), None),
-            ("Avg current", "%s   recent %s" % (si_format(avg / 1000.0, "A") if avg else "--",
-                                                si_format(rec / 1000.0, "A") if rec else "--"), None),
-            ("Time left", "%s   recent %s" % (fmt_hours(hl_avg), fmt_hours(hl_rec)), None),
-        ]
-        hl = hl_rec if hl_rec is not None else hl_avg
-        if b.stopped:
-            rows[3] = ("Time left", "device is off", MAGENTA)
+        charging = active and b.charging()
+
+        def mah_wh(q):
+            return "%8.1f mAh   %6.3f Wh" % (q, q * v / 1000.0)
+        rows = [("Used", mah_wh(b.out_mah), None)]
+        if b.in_mah >= 0.05 or charging:
+            rows.append(("Charged", mah_wh(b.in_mah), BLUE))
+        rows.append(("Left", mah_wh(left), None))
+        rows.append(("Avg current", "%s   recent %s" % (si_format(avg / 1000.0, "A") if avg else "--",
+                                                        si_format(rec / 1000.0, "A") if rec else "--"), None))
+        if charging:
+            rate = rec if (rec is not None and rec < 0) else (b.last_d * 1000.0 if b.last_d else None)
+            hf = b.hours_to_full(rate)
+            rows.append(("Time to full", fmt_hours(hf) if hf is not None else "--", BLUE))
+            if hf is not None and b.now_wall:
+                full = datetime.datetime.fromtimestamp(b.now_wall + hf * 3600)
+                rows.append(("Full at", full.strftime("%a %b %d  %H:%M") + "  (est.)", BLUE))
+            else:
+                rows.append(("Full at", "--", None))
+        elif b.stopped:
+            rows.append(("Time left", "device is off", MAGENTA))
             rows.append(("Turned off", datetime.datetime.fromtimestamp(b.stopped[0]).strftime("%a %b %d  %H:%M:%S"),
                          MAGENTA))
-        elif hl is not None and b.now_wall:
-            end = datetime.datetime.fromtimestamp(b.now_wall + hl * 3600)
-            rows.append(("Empty at", end.strftime("%a %b %d  %H:%M") + "  (est.)", CYAN))
         else:
-            rows.append(("Empty at", "--", None))
-        title = "%g mAh  %g V" % (cfg["capacity_mah"], v)
+            hl_avg = b.hours_left(avg)
+            hl_rec = b.hours_left(rec)
+            rows.append(("Time left", "%s   recent %s" % (fmt_hours(hl_avg), fmt_hours(hl_rec)), None))
+            hl = hl_rec if hl_rec is not None else hl_avg
+            if hl is not None and b.now_wall:
+                end = datetime.datetime.fromtimestamp(b.now_wall + hl * 3600)
+                rows.append(("Empty at", end.strftime("%a %b %d  %H:%M") + "  (est.)", CYAN))
+            else:
+                rows.append(("Empty at", "--", None))
+        rows = rows[:6]
+        title = ("CHARGING   " if charging else "") + "%g mAh  %g V" % (cfg["capacity_mah"], v)
         msg = self.battery_msg
         if msg is None:
             if not active:
@@ -1967,10 +2042,12 @@ class App:
                 msg = ("Counts charge used while connected in DC Amps.", FAINT)
             elif b.unmeasured_s > 0:
                 msg = ("%s not measured (disconnected or no readings)." % fmt_duration(b.unmeasured_s), ORANGE)
+        if charging:
+            note = "charging"
+        else:
+            note = ("remaining  -  " + self.battery_profile)[:34] if self.battery_profile else "remaining"
         self.battery_panel.info = {"pct": pct, "active": active or b.start_wall is not None, "rows": rows,
-                                   "title": title, "msg": msg,
-                                   "pct_note": ("remaining  -  " + self.battery_profile)[:34]
-                                   if self.battery_profile else "remaining"}
+                                   "title": title, "msg": msg, "charging": charging, "pct_note": note}
         self.battery_panel.redraw()
 
     def on_battery_event(self, event, wall):

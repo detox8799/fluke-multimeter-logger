@@ -4,12 +4,22 @@ Read, graph and log measurements from a **Fluke 8808A** bench multimeter over it
 
 ![screenshot](screenshot.png)
 
+## Download (no Python needed)
+
+Get **`Fluke 8808A Meter.exe`** from the [Releases](../../releases) page, or from the latest run on the [Actions](../../actions) tab (open the run, then download *Fluke-8808A-Meter-exe* under Artifacts). Put it in any folder and double-click it. Settings and logs are saved next to the .exe.
+
+Windows may show "Windows protected your PC" the first time, because the app isn't code-signed: click **More info → Run anyway**.
+
+To build it yourself, double-click **`build_exe.bat`** (needs Python on the PC that builds it). The app appears in the `dist` folder.
+
 ## Files
 
 | File | What it is |
 |---|---|
 | `fluke8808a_gui.py` | Desktop app: live reading, mode buttons, graph, min/max/average, CSV logging |
 | `fluke8808a_logger.py` | Minimal command-line logger: DC amps to CSV |
+| `build_exe.bat` | Builds the stand-alone `Fluke 8808A Meter.exe` |
+| `fluke8808a.ico` | App icon |
 
 Both need Python 3.8 or newer and [pyserial](https://pypi.org/project/pyserial/).
 
@@ -38,7 +48,7 @@ Both need Python 3.8 or newer and [pyserial](https://pypi.org/project/pyserial/)
 - **Measurement**: meter speed (slow / medium / fast), **range lock** (recommended for battery tests, so autoranging can't miss spikes), and read interval down to *Fastest* (as fast as the serial link allows, roughly 25-40 readings/s at 19200 baud).
 - **Graph**: drag to move back in time, mouse wheel to zoom, scrollbar, **LIVE** button to return to the newest readings, hover for exact value and time. Zoomed out, every pixel shows the lowest and highest reading in it, so short spikes never disappear. Keeps up to 10 million points (60+ hours at full speed); beyond that it thins the oldest data while keeping every peak. Markers show disconnects, reconnects, low battery and device shutoff.
 - **Open log**: load an earlier CSV and browse it the same way.
-- **Battery panel** (DC Amps): % left with a battery graphic, mAh and Wh used and left, average and recent current, time left and estimated empty time. **Battery settings** (capacity, nominal voltage, starting charge, usable capacity, warning level, shutoff detection) are saved as named profiles. **Shutoff detection** spots when the device stops drawing current, records the runtime and mAh delivered, and can stop logging.
+- **Battery panel** (DC Amps): % left with a battery graphic, mAh and Wh used and left. **Charging** (negative current) adds charge back, up to 100%: the panel turns blue and shows charge added, time to full and when it'll be full. A *Current direction* setting handles leads wired the other way round. Also average and recent current, time left and estimated empty time. **Battery settings** (capacity, nominal voltage, starting charge, usable capacity, warning level, shutoff detection) are saved as named profiles. **Shutoff detection** spots when the device stops drawing current, records the runtime and mAh delivered, and can stop logging.
 - **CSV logging**: by default one row per second with average, minimum, maximum, sample count, mAh used and battery %, so spikes show in the max column while a 60-hour file stays around 10 MB. Choose *Every reading* to save each raw reading instead. Optional *Stop after N hours*.
 - **Log file naming**: type a **Name** (e.g. `PSU test`) and it's combined with the date and time, e.g. `PSU test_12-18-2026_14-30-05.csv`. The **Naming...** window sets:
   - the pattern, using `{name}`, `{date}`, `{time}` and `{mode}` plus any text you like (e.g. `PSU-{name}-{date}`)
