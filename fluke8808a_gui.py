@@ -55,7 +55,7 @@ except Exception as _e:
 
 clock = time.monotonic
 
-APP_VERSION = "3.1"
+APP_VERSION = "3.2"
 APP_TITLE = "Fluke 8808A Meter"
 DEFAULT_PORT = "COM7"
 SETTINGS_FILE = "fluke8808a_settings.json"
@@ -161,9 +161,22 @@ def setup_style(root):
 def draw_lcd_bar(c, x0, y0, x1, y1, left, right="", fg=LCD_FG, bg=LCD_BG):
     c.create_rectangle(x0, y0, x1, y1, fill=bg, outline=blend(fg, bg, 0.55))
     ym = (y0 + y1) / 2
-    c.create_text(x0 + 9, ym, text=left.upper(), anchor="w", fill=fg, font=(LCD, 12, "bold"))
-    if right:
-        c.create_text(x1 - 9, ym, text=right, anchor="e", fill=fg, font=(LCD, 11, "bold"))
+    lid = c.create_text(x0 + 9, ym, text=left.upper(), anchor="w", fill=fg, font=(LCD, 12, "bold"))
+    if not right:
+        return
+    # Keep the right-hand text clear of the left label: use a smaller font, then cut the start, if it won't fit
+    room_left = (c.bbox(lid) or (0, 0, x0 + 9, 0))[2] + 12
+    rid = None
+    for size in (11, 10, 9, 8):
+        if rid is not None:
+            c.delete(rid)
+        rid = c.create_text(x1 - 9, ym, text=right, anchor="e", fill=fg, font=(LCD, size, "bold"))
+        if (c.bbox(rid) or (x1, 0, x1, 0))[0] >= room_left:
+            return
+    text = right
+    while len(text) > 1 and (c.bbox(rid) or (x1, 0, x1, 0))[0] < room_left:
+        text = text[1:]
+        c.itemconfigure(rid, text=u"\u2026" + text.lstrip())
 
 
 # --------------------------------------------------------------------------- meter data
@@ -1713,7 +1726,8 @@ class BatteryPanel(tk.Canvas):
             col = BLUE
         if not active:
             col = blend(col, PANEL, 0.35)
-        draw_lcd_bar(c, 8, 8, w - 8, 34, "Battery", info.get("title", ""), fg=col)
+        draw_lcd_bar(c, 8, 8, w - 8, 34, "Charging" if info.get("charging") else "Battery",
+                     info.get("title", ""), fg=col)
         # battery outline
         x0, y0, x1, y1 = 16, 48, 168, 102
         c.create_rectangle(x0, y0, x1, y1, outline=col, width=2)
@@ -2863,7 +2877,7 @@ class App:
             else:
                 rows.append(("Empty at", "--", None))
         rows = rows[:6]
-        title = ("CHARGING   " if charging else "") + "%g mAh  %g V" % (cfg["capacity_mah"], v)
+        title = "%g mAh  %g V" % (cfg["capacity_mah"], v)
         msg = self.battery_msg
         if msg is None:
             if not active:
