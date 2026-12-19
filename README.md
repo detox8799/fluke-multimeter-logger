@@ -11,7 +11,7 @@ Read, graph and log measurements from a **Fluke 8808A** bench multimeter over it
 | `fluke8808a_gui.py` | Desktop app: live reading, mode buttons, graph, min/max/average, CSV logging |
 | `fluke8808a_logger.py` | Minimal command-line logger: DC amps to CSV |
 
-Both work with Python 2.7 and 3.x and need only [pyserial](https://pypi.org/project/pyserial/).
+Both need Python 3.8 or newer and [pyserial](https://pypi.org/project/pyserial/).
 
 ## Setup
 

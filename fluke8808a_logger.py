@@ -1,14 +1,12 @@
 """
 Log DC current (amps) from a Fluke 8808A over RS-232 to a CSV file.
-Works with old and new Python (2.7 and 3.x).
+Needs Python 3.8 or newer.
 
 Run from Command Prompt in this folder:
     py -m pip install pyserial      (once)
     py fluke8808a_logger.py
 Press Ctrl+C to stop. Readings are saved to the CSV as they come in.
 """
-from __future__ import print_function
-
 import csv
 import datetime
 import sys
@@ -26,8 +24,7 @@ FUNCTION = "ADC"       # "ADC" = DC amps, "AAC" = AC amps
 OUTFILE = "amp_log_" + datetime.datetime.now().strftime("%Y%m%d_%H%M%S") + ".csv"
 # -----------------------------------------------------------------------------
 
-PY2 = sys.version_info[0] == 2
-clock = getattr(time, "monotonic", time.time)
+clock = time.monotonic
 
 
 def read_prompt(ser):
@@ -61,9 +58,7 @@ def send(ser, command):
 
 
 def open_csv(path):
-    if PY2:
-        return open(path, "wb")
-    return open(path, "w", newline="")
+    return open(path, "w", newline="", encoding="utf-8-sig")
 
 
 def main():

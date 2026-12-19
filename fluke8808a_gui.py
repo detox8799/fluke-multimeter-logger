@@ -11,7 +11,7 @@ Fluke 8808A meter panel
     configurable battery profiles, shutoff detection
   - CSV logging: per-period min / max / average summary, or every reading
 
-Needs only Python (2.7 or 3.x, with Tkinter) and pyserial:
+Needs Python 3.8 or newer (with the Tkinter that comes with it) and pyserial:
     py -m pip install pyserial
 Run:
     py fluke8808a_gui.py
@@ -19,8 +19,6 @@ Run:
 Meter serial settings: same baud as the app (9600 or 19200), 8 data bits,
 no parity, echo off, print-only rate 0. Null-modem cable to the meter.
 """
-from __future__ import print_function, division
-
 import array
 import bisect
 import csv
@@ -34,19 +32,10 @@ import sys
 import threading
 import time
 
-PY2 = sys.version_info[0] == 2
-if PY2:
-    import Tkinter as tk
-    import ttk
-    import tkFileDialog as filedialog
-    import tkMessageBox as messagebox
-    import tkFont as tkfont
-    import Queue as queue
-else:
-    import tkinter as tk
-    from tkinter import ttk, filedialog, messagebox
-    from tkinter import font as tkfont
-    import queue
+import queue
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+from tkinter import font as tkfont
 
 SERIAL_ERROR = ""
 try:
@@ -57,7 +46,7 @@ except Exception as _e:
     list_ports = None
     SERIAL_ERROR = "%s: %s" % (type(_e).__name__, _e)
 
-clock = getattr(time, "monotonic", time.time)
+clock = time.monotonic
 
 APP_TITLE = "Fluke 8808A Meter"
 DEFAULT_PORT = "COM7"
@@ -317,15 +306,11 @@ def build_log_name(pattern, name, date_fmt, time_fmt, mode, when):
 
 
 def open_csv(path):
-    if PY2:
-        return open(path, "wb")
-    return open(path, "w", newline="")
+    return open(path, "w", newline="", encoding="utf-8-sig")
 
 
 def open_csv_read(path):
-    if PY2:
-        return open(path, "rb")
-    return open(path, "r", newline="")
+    return open(path, "r", newline="", encoding="utf-8-sig")
 
 
 def open_with_default_app(path):
@@ -499,7 +484,7 @@ class MeterWorker(threading.Thread):
 
 
 # --------------------------------------------------------------------------- battery
-class BatteryMeter(object):
+class BatteryMeter:
     """Counts charge used (mAh) from DC current readings and estimates what's left."""
 
     def __init__(self, cfg):
@@ -1175,7 +1160,7 @@ class Tile(tk.Frame):
 
 
 # --------------------------------------------------------------------------- dialogs
-class NamingDialog(object):
+class NamingDialog:
     """How log files are named and where they go."""
 
     def __init__(self, app):
@@ -1260,7 +1245,7 @@ class NamingDialog(object):
         self.top.destroy()
 
 
-class BatteryDialog(object):
+class BatteryDialog:
     """Battery settings, with named profiles."""
     FIELDS = [  # key, label, unit, minimum, maximum
         ("capacity_mah", "Capacity", "mAh", 0.001, 1e7),
@@ -1405,7 +1390,7 @@ class BatteryDialog(object):
 
 
 # --------------------------------------------------------------------------- main window
-class App(object):
+class App:
     def __init__(self, root):
         self.root = root
         root.title(APP_TITLE)
@@ -2092,15 +2077,12 @@ class App(object):
         p = self.battery.percent()
         return ["%.4f" % self.battery.used_mah, "" if p is None else "%.2f" % p]
 
-    def _u(self, s):
-        return s.encode("utf-8") if PY2 else s
-
     def log_reading(self, wall, value, mode, over):
         if self.log_file is None or wall < self.log_wall0:
             return
         if not self.log_every:
             stamp = datetime.datetime.fromtimestamp(wall).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-            self.write_row([stamp, "%.3f" % (wall - self.log_wall0), mode, self._u(MODE_UNITS[mode]),
+            self.write_row([stamp, "%.3f" % (wall - self.log_wall0), mode, MODE_UNITS[mode],
                             "OL" if over else "%.7g" % value] + self.battery_cols(mode))
             return
         b = self.bucket
@@ -2130,7 +2112,7 @@ class App(object):
         else:
             avg = lo = hi = "OL"
         self.write_row([stamp, "%.3f" % max(0.0, b["start"] - self.log_wall0), b["mode"],
-                        self._u(MODE_UNITS[b["mode"]]), avg, lo, hi, b["n"], b["ol"]] + self.battery_cols(b["mode"]))
+                        MODE_UNITS[b["mode"]], avg, lo, hi, b["n"], b["ol"]] + self.battery_cols(b["mode"]))
 
     def write_row(self, row):
         try:
